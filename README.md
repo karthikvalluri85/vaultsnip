@@ -6,6 +6,8 @@
 [![Live app](https://img.shields.io/badge/live-vaultsnip.pages.dev-0d6b5d)](https://vaultsnip.pages.dev)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 [![Version](https://img.shields.io/github/package-json/v/karthikvalluri85/vaultsnip)](CHANGELOG.md)
+[![Product Hunt](https://img.shields.io/badge/Product%20Hunt-VaultSnip-da552f?logo=producthunt&logoColor=white)](https://www.producthunt.com/products/vaultsnip)
+[![Watch the demo](https://img.shields.io/badge/YouTube-watch%20the%20demo-red?logo=youtube&logoColor=white)](https://www.youtube.com/watch?v=Vp-vUWQXGiw)
 
 **Blur sensitive text in any screenshot. Free, offline, in your browser.**
 
@@ -16,7 +18,8 @@ image you can copy straight into Slack, Teams, a ticket or a slide. Nothing is u
 **Try it:** https://vaultsnip.pages.dev (no sign-up, no key, no upload) ·
 [Chrome](https://chromewebstore.google.com/detail/cdmldcadgijefheekeamiicgcoimlbkg) ·
 [Edge](https://microsoftedge.microsoft.com/addons/detail/jhlhonheebmedikjjmeaklgfeohabloa) ·
-[Hugging Face](https://huggingface.co/spaces/karthikvalluri/vaultsnip)
+[Hugging Face](https://huggingface.co/spaces/karthikvalluri/vaultsnip) ·
+[Product Hunt](https://www.producthunt.com/products/vaultsnip)
 
 Works with screenshots of Power BI, Tableau, Looker, Qlik, Excel, Google Sheets, Salesforce, Jira, PDF report pages and
 any other app on your screen.
@@ -56,6 +59,8 @@ paste → quick local OCR → mask everything except an allowlist → first mask
 <img src=".github/media/vaultsnip-demo.gif" alt="VaultSnip walkthrough on the fictional sample dashboard: paste a screenshot, the first masks in seconds, the background checks finishing, copying the masked image, blurring every chart shape in one click, and the replica with made-up values drawn in place" width="900">
 
 *VaultSnip 0.14.0 on the bundled fictional sample: the first masks within seconds, the full check about half a minute later on a 2-core laptop (the recording skips the waits).*
+
+**Video walkthrough:** [VaultSnip on YouTube](https://www.youtube.com/watch?v=Vp-vUWQXGiw).
 
 ## Features
 
