@@ -4,7 +4,20 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.15.0] - 2027-01-01
+
+The check asks about what it cannot judge. Before, a picture could turn green with a working QR code, a column of birth years or a customer called "Target" still readable. Found on the device like everything else: no new download, stored file, permission or request.
+
+### Added
+- **QR codes, year-like values and names made of safe words are findings to review** (`web/lookagain.js`). A QR code is found by its three corner squares (its contents are never read). A number from 1900 to 2099 is asked about when it stands among values, under a header such as *Birth Year* or *Headcount*, or alone and large on a card; years under *Year*, in date order or beside a month are left alone. Safe words are asked about in a table column headed *Customer*, *Owner*, *Account Manager* and the like. A whole column is one finding. Nothing is masked on its own: mask it, blur over it, or keep it at that spot. Batch mode holds such a picture back, and the desktop app does not copy it, until it is settled.
+- **"Have you looked it over?"** The first quick **Copy masked image** or **Download** shows the masked image itself and asks. Once per picture, and once more if the yes was given before the deeper checks had finished.
+
+### Changed
+- The green strip says **No readable text found** instead of *Looks clean*, and asks you to check names, years and QR codes yourself.
+
 ### Fixed
+- **A year-like number you chose to mask is replaced by another number.** It was "replaced" with itself, because years are labels elsewhere.
+- **A box drawn by hand is never left as it was in the replica.** Its content could pass for a chart's shape, a QR code above all. A hidden QR code is blurred over whole.
 - **The offline cache picks up new releases.** The service worker served the reader's program and the on-device AI runtime from its cache for ever; those files change between releases, so a returning visitor could keep an old reader after an update. They are still served from the cache at once, and fetched again in the background, so the next visit has the new ones.
 - **Desktop app: the clipboard gets the masked image whenever the check turns green**, also after *Hide everything uncertain* or resolving the findings by hand, not only when it passed on its own (once per picture). The hotkey also closes an open receipt dialog before the new crop screen.
 - **The extension package no longer carries the site's own files** (the Power BI, Tableau and Excel pages, the sitemap, robots.txt and the offline cache script).
