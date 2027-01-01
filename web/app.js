@@ -680,7 +680,8 @@ customer service staff agent team people everyone nobody someone something nothi
     S.keptBoxes = keep ? words.filter(w => w.inCm && !w.ghost && w.conf >= 80 && !commentType(w)) : [];
     const labels = countLabels(words);
     indexColumns(words).forEach(w => labels.add(w));
-    S.valueYears = new Set();
+    // a year-like number the user chose to mask is a value too: without this it would be "replaced" with itself
+    S.valueYears = new Set(S.masks.filter(m => m.on && m.src === 'check' && YEARLIKE.test(m.text || '')).map(m => m.text));
     const flagged = words.map(w => {
       // (a scrap of a slanted label that the second look read as safe words is not masked)
       let type = w.lookSafe || w.inDate ? null : keep && w.inCm ? commentType(w) : labels.has(w) ? null : classify(w.text);
@@ -1516,11 +1517,61 @@ customer service staff agent team people everyone nobody someone something nothi
       // it is still a finding (a lone digit there can be part of a real number), only listed after the others
       flags.push({ x: w.x - 3, y: w.y - 3, w: w.w + 6, h: w.h + 6, text: w.text, type: t, severity: t === 'Text not on allowlist' ? 'review' : 'block', resolved: false, likelyMark: noText(w) });
     });
+    flags.push(...lookAgain());
     S.flags = flags; S.chartMarks = marks; S.setAside = setAside;
     updateGate();
     detectFingerprint();
     setStatus(flags.length ? `Check found ${flags.length} item${flags.length > 1 ? 's' : ''} to resolve.` : 'Check passed: it found nothing readable outside the masks. It can still miss something, so look over the masked image before you share it.', false);
     draw();
+  }
+  // What the check cannot judge (web/lookagain.js): a QR code, a year-like number that looks like a value, and names made
+  // of safe words in a column of customers or owners. They are findings to review, never masked on their own: one finding
+  // for a whole column, so a table costs one decision. parts: the boxes it stands for.
+  const partsOf = f => f.parts || [f];
+  // how much of a box is hidden: under a mask that is on, or under an area the user blurred
+  function hiddenShare(b, covers) {
+    const N = 12; let hit = 0;
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+      const px = b.x + b.w * (i + 0.5) / N, py = b.y + b.h * (j + 0.5) / N;
+      if (covers.some(c => px >= c.x && px <= c.x + c.w && py >= c.y && py <= c.y + c.h)) hit++;
+    }
+    return hit / (N * N);
+  }
+  function lookAgain() {
+    if (!window.VSLook || !S.img) return [];
+    const on = S.masks.filter(m => m.on).concat(S.blurs), kept = S.masks.filter(m => !m.on && m.userOff);
+    const settled = b => hiddenShare(b, on) > 0.6 || hiddenShare(b, kept) > 0.6;   // hidden already, or the user chose to show it
+    const extra = extraAllow(), userSafe = w => { const k = sessionKey(w.text.toLowerCase()); return S.sessionAllow.has(k) || extra.has(k); };
+    const words = S.words.filter(w => !(S.keepComments && inComment(w)));
+    const shown = w => !classify(w.text) && !userSafe(w) && !settled(w);
+    const out = [], list = a => a.slice(0, 4).join(', ') + (a.length > 4 ? ` and ${a.length - 4} more` : '');
+    const push = (kind, boxes, texts, text, type, why) => {
+      if (!boxes.length) return;
+      const parts = boxes.map((b, i) => ({ x: b.x - 3, y: b.y - 3, w: b.w + 6, h: b.h + 6, text: texts[i] }));
+      const x = Math.min(...parts.map(b => b.x)), y = Math.min(...parts.map(b => b.y));
+      out.push({ x, y, w: Math.max(...parts.map(b => b.x + b.w)) - x, h: Math.max(...parts.map(b => b.y + b.h)) - y, parts, text, type, why, look: kind, severity: 'review', resolved: false });
+    };
+    VSLook.nameColumns(words, shown).forEach(c => push('name', c.parts, c.shown, `${c.head}: ${list(c.shown)}`, 'Name in context', 'Safe words, but this column may list names'));
+    VSLook.yearValues(words).forEach(c => {
+      const open = c.parts.map((b, i) => i).filter(i => !settled(c.parts[i]));
+      push('year', open.map(i => c.parts[i]), open.map(i => c.shown[i]), (c.head ? c.head + ': ' : '') + list(open.map(i => c.shown[i])), 'Number or money', 'Kept as a year, but it may be a value or a year of birth');
+    });
+    const px = pixels();
+    if (px) VSLook.qrCodes({ width: px.W, height: px.H, data: px.d }).filter(b => hiddenShare(b, on) < 0.85 && hiddenShare(b, kept) < 0.85)
+      .forEach(b => push('qr', [b], ['(QR code)'], 'QR code', 'Unread text', 'Anyone can scan it, and it can hold a name, an account or a link'));
+    return out;
+  }
+  const maskFinding = f => { partsOf(f).forEach(b => { if (YEARLIKE.test(b.text || '')) S.valueYears.add(b.text); S.masks.push({ x: b.x, y: b.y, w: b.w, h: b.h, type: 'Added after check', text: b.text, on: true, src: 'check' }); }); f.resolved = true; };
+  const keepFinding = f => { partsOf(f).forEach(b => S.masks.push({ x: b.x, y: b.y, w: b.w, h: b.h, type: 'Kept by you', text: b.text, on: false, userOff: true, src: 'user' })); f.resolved = true; };
+  // Blurring over a finding settles it as well as a mask does; taking the blur away opens it again.
+  function blursSettle() {
+    if (!['pass', 'review', 'blocked'].includes(S.gate)) return;
+    let changed = false;
+    S.flags.forEach(f => {
+      const under = partsOf(f).every(b => hiddenShare(b, S.blurs) > 0.95);
+      if (!f.resolved && under) { f.resolved = f.byBlur = changed = true; } else if (f.byBlur && !under) { f.resolved = f.byBlur = false; changed = true; }
+    });
+    if (changed) updateGate();
   }
   // Warns when brand colours or an unmasked corner logo remain in the image after masking.
   // Warns when the masked image may still identify the client by how it looks rather than by its text: a logo or
@@ -1566,7 +1617,7 @@ customer service staff agent team people everyone nobody someone something nothi
   // Nothing hidden is shown; each new box counts as your decision and can still be switched off.
   function hideUncertain() {
     const open = S.flags.filter(f => !f.resolved);
-    open.forEach(f => { S.masks.push({ x: f.x, y: f.y, w: f.w, h: f.h, type: 'Added after check', text: f.text, on: true, src: 'check' }); f.resolved = true; });
+    open.forEach(maskFinding);
     updateGate(); renderTypes(); draw();
     if (open.length) setStatus(`Hid ${open.length} uncertain item${open.length > 1 ? 's' : ''}. Check passed.`, false);
     return open.length;
@@ -1597,8 +1648,9 @@ customer service staff agent team people everyone nobody someone something nothi
       running: ['amber', 'Checking…', 'Re-reading the masked image six ways on this device.'],
       dirty: ['amber', 'Masks changed', 'Re-run the check to confirm.'],
       policy: ['amber', 'Policy changed', 'Re-apply the policy to update the masks.'],
-      pass: ['green', 'Looks clean', 'Checked six ways on this device, nothing readable found outside the masks. Take a last look, then copy.'],
-      review: ['amber', `${open} to review`, 'Words not on the safe list are still readable. Mask them or mark them safe.'],
+      // not "clean": the check finds text that is not on the safe list, and cannot tell whether a safe word is a name
+      pass: ['green', 'No readable text found', 'Apart from safe words and years. Check names, years and QR codes yourself, then copy.'],
+      review: ['amber', `${open} to review`, 'Something the check cannot judge is still readable. Mask each one, or keep it if it is harmless.'],
       blocked: ['red', `${open} still readable`, 'Numbers or IDs are still readable. Mask each one, or keep it if harmless.']
     }[S.gate] || ['wait', '', ''];
     st.className = 'strip ' + map[0];
@@ -1634,8 +1686,8 @@ customer service staff agent team people everyone nobody someone something nothi
       dirty: ['pending', 'Masks changed', 'Re-run the check before sending.'],
       policy: ['pending', 'Policy changed', 'Click "Re-apply policy" so the new names and words take effect. The check then runs again.'],
       // not "Pass": the check can miss what neither reader saw, and the last look is the user's
-      pass: ['pass', 'Nothing found', (S.flags.length ? 'Every finding is resolved. ' : 'The check found nothing readable outside the masks. ') + 'It can still miss something: look over the masked image (Zoom 2×) before you share it.'],
-      review: ['review', 'Review needed', 'Unlisted words are still readable. Mask them or mark them safe.'],
+      pass: ['pass', 'Nothing found', (S.flags.length ? 'Every finding is resolved. ' : 'The check found nothing readable outside the masks. ') + 'It can still miss something: check names, years and QR codes on the masked image (Zoom 2×) before you share it.'],
+      review: ['review', 'Review needed', 'Words, names, years or a QR code may still give something away. Mask each one, or keep it if it is harmless.'],
       blocked: ['blocked', 'Blocked', 'Numbers or IDs are still readable. Mask each one, or keep it if it is not sensitive.']
     }[S.gate];
     g.className = 'gate ' + map[0];
@@ -1667,14 +1719,14 @@ customer service staff agent team people everyone nobody someone something nothi
     const rank = f => (f.resolved ? 4 : 0) + (f.likelyMark ? 2 : 0) + (f.severity === 'block' ? 0 : 1);
     S.flags.slice().sort((a, b) => rank(a) - rank(b)).forEach(f => {
       const d = document.createElement('div');
-      d.className = 'flag' + (f.resolved ? ' done' : '');
+      d.className = 'flag' + (f.look ? ' look' : '') + (f.resolved ? ' done' : '');
       d.innerHTML = `<span class="sw" style="background:${f.severity === 'block' ? 'var(--bad)' : 'var(--warn)'}"></span><span class="what"><code></code><small></small></span>`;
       d.querySelector('code').textContent = f.resolved ? `${f.text} (resolved)` : f.text;
-      d.querySelector('small').textContent = f.resolved ? '' : f.likelyMark ? 'Probably a chart mark: no text was found here' : f.severity === 'block' ? 'A number or ID can still be read' : 'A word not on the allowlist can still be read';
+      d.querySelector('small').textContent = f.resolved ? '' : f.why ? f.why : f.likelyMark ? 'Probably a chart mark: no text was found here' : f.severity === 'block' ? 'A number or ID can still be read' : 'A word not on the allowlist can still be read';
       if (!f.resolved && shared) d.insertBefore(findingCrop(f, shared), d.children[1]);
       if (!f.resolved) {
         d.tabIndex = 0;
-        d.setAttribute('aria-label', `Finding: ${f.text}. Press M to mask it${f.severity === 'review' ? ', S if it is safe to keep' : ', K to keep it'}.`);
+        d.setAttribute('aria-label', `Finding: ${f.text}. Press M to mask it${f.severity === 'review' && !f.look ? ', S if it is safe to keep' : ', K to keep it'}.`);
         d.onkeydown = e => {
           const k = e.key.toLowerCase(), btn = k === 'm' ? d.querySelector('[data-act=mask]') : (k === 's' || k === 'k') ? d.querySelector('[data-act=keep]') : null;
           if (!btn) return;
@@ -1682,17 +1734,17 @@ customer service staff agent team people everyone nobody someone something nothi
           const next = $('flags').querySelector('.flag[tabindex="0"]'); if (next) next.focus();   // straight on to the next one
         };
         const mk = document.createElement('button'); mk.type = 'button'; mk.textContent = 'Mask it'; mk.dataset.act = 'mask';
-        mk.onclick = () => { S.masks.push({ x: f.x, y: f.y, w: f.w, h: f.h, type: 'Added after check', text: f.text, on: true, src: 'check' }); f.resolved = true; updateGate(); renderTypes(); draw(); };
+        mk.onclick = () => { maskFinding(f); updateGate(); renderTypes(); draw(); };
         d.appendChild(mk);
-        if (f.severity === 'review') {
+        if (f.severity === 'review' && !f.look) {
           const ok = document.createElement('button'); ok.type = 'button'; ok.textContent = 'Safe to keep'; ok.dataset.act = 'keep';
           ok.onclick = () => { S.sessionAllow.add(sessionKey(f.text.toLowerCase())); f.resolved = true; updateGate(); draw(); };
           d.appendChild(ok);
         } else {
           // a number or ID that is not sensitive here ("Top 5", a version number): kept at this spot only, never everywhere
           const keepIt = document.createElement('button'); keepIt.type = 'button'; keepIt.textContent = 'Not sensitive, keep it'; keepIt.dataset.act = 'keep';
-          keepIt.title = 'Keep this one value readable. Only this spot; the same number elsewhere stays masked.';
-          keepIt.onclick = () => { S.masks.push({ x: f.x, y: f.y, w: f.w, h: f.h, type: 'Kept by you', text: f.text, on: false, userOff: true, src: 'user' }); f.resolved = true; updateGate(); renderTypes(); draw(); };
+          keepIt.title = f.look ? 'Keep it readable, at this spot only.' : 'Keep this one value readable. Only this spot; the same number elsewhere stays masked.';
+          keepIt.onclick = () => { keepFinding(f); updateGate(); renderTypes(); draw(); };
           d.appendChild(keepIt);
         }
       }
@@ -1702,17 +1754,17 @@ customer service staff agent team people everyone nobody someone something nothi
 
   // A close-up of one finding in the image as it would be shared: the finding outlined, with a little of what is around it.
   function findingCrop(f, src) {
-    const padX = Math.max(f.h * 2.5, 24), padY = Math.max(f.h * 0.8, 8);
+    const lineH = partsOf(f)[0].h, padX = Math.max(f.look === 'qr' ? 0 : lineH * 2.5, 24), padY = Math.max(f.look === 'qr' ? 0 : lineH * 0.8, 8);
     const x0 = Math.max(0, Math.floor(f.x - padX)), y0 = Math.max(0, Math.floor(f.y - padY));
     const x1 = Math.min(src.width, Math.ceil(f.x + f.w + padX)), y1 = Math.min(src.height, Math.ceil(f.y + f.h + padY));
-    const H = 48, k = Math.min(4, H / Math.max(1, y1 - y0)), c = document.createElement('canvas');
+    const H = f.parts && (f.parts.length > 1 || f.look === 'qr') ? 130 : 48, k = Math.min(4, H / Math.max(1, y1 - y0)), c = document.createElement('canvas');
     c.width = Math.max(1, Math.round((x1 - x0) * k)); c.height = Math.max(1, Math.round((y1 - y0) * k)); c.className = 'crop';
     c.setAttribute('role', 'img'); c.setAttribute('aria-label', `Close-up of "${f.text}" in the masked image`);
     const x = c.getContext('2d');
     x.imageSmoothingEnabled = k < 1;
     x.drawImage(src, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
     x.strokeStyle = f.severity === 'block' ? '#b03c38' : '#a55d00'; x.lineWidth = 2; x.setLineDash([4, 3]);
-    x.strokeRect((f.x - x0) * k, (f.y - y0) * k, f.w * k, f.h * k);
+    partsOf(f).forEach(b => x.strokeRect((b.x - x0) * k, (b.y - y0) * k, b.w * k, b.h * k));
     return c;
   }
 
@@ -1738,7 +1790,7 @@ customer service staff agent team people everyone nobody someone something nothi
     });
     if (S.keepComments) { x.setLineDash([3, 3]); x.lineWidth = lw; x.strokeStyle = '#0d6b5d'; S.comments.forEach(l => x.strokeRect(l.left - 4, l.top - 3, l.right - l.left + 8, l.bottom - l.top + 6)); }
     x.setLineDash([4, 3]);
-    S.flags.filter(f => !f.resolved).forEach(f => { x.lineWidth = lw * 1.5; x.strokeStyle = f.severity === 'block' ? '#b03c38' : '#a55d00'; x.strokeRect(f.x, f.y, f.w, f.h); });
+    S.flags.filter(f => !f.resolved).forEach(f => { x.lineWidth = lw * 1.5; x.strokeStyle = f.severity === 'block' ? '#b03c38' : '#a55d00'; partsOf(f).forEach(b => x.strokeRect(b.x, b.y, b.w, b.h)); });
     x.setLineDash([]);
     if (drag && drag.moved) { x.lineWidth = lw; x.strokeStyle = S.tool === 'blur' ? '#0d6b5d' : '#14181e'; x.setLineDash([6, 4]); x.strokeRect(drag.x0, drag.y0, drag.x1 - drag.x0, drag.y1 - drag.y0); x.setLineDash([]); }
   }
@@ -1769,7 +1821,7 @@ customer service staff agent team people everyone nobody someone something nothi
       dirty: `You changed what is hidden. Run the check again to confirm nothing sensitive is readable.`,
       policy: 'Click "Re-apply policy" to update what is hidden with your new names and safe words.',
       blocked: `${plural(blocks, 'number or ID is', 'numbers or IDs are')} still readable. For each one, choose "Mask it", or "Not sensitive, keep it" if it is harmless (like the 5 in "Top 5").`,
-      review: `${plural(open.length, 'word is', 'words are')} readable but not on the safe list. Mask them, or mark them safe to keep.`,
+      review: `${plural(open.length, 'item needs', 'items need')} your decision. Mask each one, or keep it if it is harmless.`,
       pass: `Ready: ${plural(hidden, 'item', 'items')} hidden and ${plural(kept, 'safe word', 'safe words')} kept${yours ? `, including ${plural(yours, 'decision', 'decisions')} of yours` : ''}. Copy the masked image above, or open the receipt or the replica.`
     }[S.gate] || '';
     $('next-step').textContent = msg;
@@ -1854,7 +1906,7 @@ customer service staff agent team people everyone nobody someone something nothi
     // a blur added or removed never changes which text is masked, so it does not need the check again; a mask does
     const blurOnly = S.tool === 'blur';
     if (!blurOnly) S.gate = 'dirty';
-    renderGate(); renderTypes(); draw();
+    renderGate(); if (blurOnly) blursSettle(); renderTypes(); draw();
   });
 
   /* ---------------- status ---------------- */
@@ -1892,7 +1944,7 @@ customer service staff agent team people everyone nobody someone something nothi
   let reviewSeq = 0;
   async function startReview(canvas) {
     // "Safe to keep" choices belong to one screenshot; a name marked safe here must not stay readable in the next.
-    S.img = canvas; S.words = []; S.masks = []; S.flags = []; S.setAside = []; S.blurs = []; S.gate = 'pending'; S.view = 'orig'; S.fid = null; S.sessionAllow = new Set(); S.autoCopied = false; S.ctx.lines = null; S.ctx.scores = null; S.ctx.state = 'idle'; S.unread.regions = null; S.unread.state = 'idle';
+    S.img = canvas; S.words = []; S.masks = []; S.flags = []; S.setAside = []; S.blurs = []; S.gate = 'pending'; S.view = 'orig'; S.fid = null; S.sessionAllow = new Set(); S.autoCopied = false; S.looked = null; S.ctx.lines = null; S.ctx.scores = null; S.ctx.state = 'idle'; S.unread.regions = null; S.unread.state = 'idle';
     S.keepComments = false; S.comments = []; S.commentVocab = new Set(); $('keep-comments').checked = false; $('cm-panel').hidden = true;
     setView('orig');
     const offer = $('btn-offer-blur'); if (offer) offer.hidden = true;
@@ -2363,7 +2415,7 @@ customer service staff agent team people everyone nobody someone something nothi
     $('dlg-send').showModal();
   };
   const AFTER_LOOK = ['btn-confirm', 'btn-dl-masked', 'btn-copy-masked', 'btn-receipt-png', 'btn-receipt-pdf'];
-  $('pf-ok').onchange = () => AFTER_LOOK.forEach(id => { $(id).disabled = !$('pf-ok').checked; });
+  $('pf-ok').onchange = () => { if ($('pf-ok').checked) S.looked = 'full'; AFTER_LOOK.forEach(id => { $(id).disabled = !$('pf-ok').checked; }); };
   // The masked image exactly as it is saved, copied and described by the receipt: the same pixels, so the same bytes.
   function maskedImage() { const c = maskedCanvas(1); if ($('pf-credit').checked) creditTag(c); return c; }
   const pngOf = c => new Promise(r => c.toBlob(r, 'image/png'));
@@ -2388,16 +2440,42 @@ customer service staff agent team people everyone nobody someone something nothi
   // The strip's copy and download: the same PNG as the dialog's, without the dialog. The strip beside them says what
   // state the image is in (quick mask, checked, findings open), so the user decides with that in view.
   const stripNote = () => S.gate === 'pass' ? '' : S.gate === 'quick' ? ' The deeper checks are still running; copy again once they finish if you want their masks too.' : ' The check has not passed yet: look it over before you share it.';
-  $('btn-strip-copy').onclick = async () => {
-    if (!S.img) return;
+  // Before the first quick copy or download the masked image itself is shown, with one question: have you looked it over?
+  // (The review screen opens on the original with the masks drawn over it, which is not what is shared.) Asked once per
+  // picture, and once more when the yes was given before the deeper checks had finished.
+  const STILL_CHECKING = () => ['quick', 'running'].includes(S.gate);
+  const mustLook = () => !S.looked || (S.looked === 'early' && !STILL_CHECKING());
+  let afterLook = null;
+  function lookFirst(verb, then) {
+    if (!mustLook()) return then();
+    const open = S.flags.filter(f => !f.resolved).length;
+    $('look-img').src = maskedCanvas(1).toDataURL('image/png');
+    $('look-note').textContent = STILL_CHECKING() ? 'The deeper checks are still running, so small print, names and numbers may still be readable. Waiting is safer.'
+      : open ? `${open} ${open === 1 ? 'item still needs' : 'items still need'} your decision, and ${open === 1 ? 'is' : 'are'} readable in this image.`
+        : S.gate === 'pass' ? 'The check cannot tell whether a safe word is a name, or a year is a value. Check names, years and QR codes yourself.'
+          : 'The masks or the policy changed and the check has not run again.';
+    $('btn-look-yes').textContent = `Yes, ${verb}`;
+    $('dlg-look').dataset.at = STILL_CHECKING() ? 'early' : 'full';
+    afterLook = { then, img: S.img };
+    $('dlg-look').showModal();
+  }
+  $('btn-look-yes').onclick = () => {
+    const a = afterLook; afterLook = null;
+    const at = $('dlg-look').dataset.at;
+    $('dlg-look').close();
+    if (!a || a.img !== S.img) return;   // another picture replaced the one that was looked at
+    S.looked = at;
+    a.then();
+  };
+  $('dlg-look').onclose = () => { $('look-img').removeAttribute('src'); };
+  $('btn-strip-copy').onclick = () => S.img && lookFirst('copy it', async () => {
     try { await copyPng(pngOf(maskedImage())); toast('Masked image copied.' + stripNote()); }
     catch (e) { toast('This browser cannot copy images. Use Download instead.'); }
-  };
-  $('btn-strip-dl').onclick = async () => {
-    if (!S.img) return;
+  });
+  $('btn-strip-dl').onclick = () => S.img && lookFirst('download it', async () => {
     saveFile(await pngOf(maskedImage()), maskedName());
     toast('Masked image saved.' + stripNote());
-  };
+  });
   $('btn-offer-blur').onclick = () => { blurAllCharts(); $('btn-offer-blur').hidden = true; };
   $('btn-copy-masked').onclick = async () => {
     if (!$('pf-ok').checked) return;
@@ -2411,7 +2489,7 @@ customer service staff agent team people everyone nobody someone something nothi
     const on = S.masks.filter(m => m.on), counts = {};
     on.forEach(m => { counts[m.type] = (counts[m.type] || 0) + 1; });
     const t = tally(), flags = S.flags || [], plural = (n, a, b) => n + ' ' + (n === 1 ? a : b);
-    const masked = flags.filter(f => S.masks.some(m => m.src === 'check' && m.on && m.x === f.x && m.y === f.y)).length;
+    const masked = flags.filter(f => f.byBlur || partsOf(f).every(b => S.masks.some(m => m.src === 'check' && m.on && m.x === b.x && m.y === b.y))).length;
     const keptByYou = flags.length - masked;
     const state = s => ({ ready: 'ran', off: 'switched off', error: 'could not run in this browser', running: 'still running when this was made', idle: 'not run' }[s] || 'not run');
     const made = new Date();
@@ -2421,7 +2499,7 @@ customer service staff agent team people everyone nobody someone something nothi
       ['Made', made.toLocaleString() + ' (' + (Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time') + ')'],
       ['Where', 'On this device, in the browser. The original screenshot and the words read from it never left it.'],
       ['Pre-flight check', S.gate === 'pass' ? 'Passed. The masked image was read again six independent ways on this device and nothing readable was found outside the masks.'
-        + (flags.length ? ` ${plural(flags.length, 'finding was', 'findings were')} resolved: ${[masked ? masked + ' masked' : '', keptByYou ? keptByYou + ' kept as not sensitive' : ''].filter(Boolean).join(', ')}.` : '') : 'Not passed'],
+        + (flags.length ? ` ${plural(flags.length, 'finding was', 'findings were')} resolved: ${[masked ? masked + ' hidden' : '', keptByYou ? keptByYou + ' kept as not sensitive' : ''].filter(Boolean).join(', ')}.` : '') : 'Not passed'],
       ['Hidden', `${plural(t.hidden, 'word or number', 'words and numbers')} in ${plural(on.length, 'box', 'boxes')}: ` + Object.keys(TYPES).filter(k => counts[k]).map(k => `${label(k)} ${counts[k]}`).join(' · ')],
       ['Blurred', S.blurs.length ? `${S.blurs.length} ${S.blurs.length === 1 ? 'area' : 'areas'} blurred by you, so the chart shapes in them cannot be read` : 'Nothing blurred: chart shapes are the real ones'],
       ['Numbers', !on.some(isNumberMask) ? 'None hidden' : S.fakeNumbers ? 'Replaced with invented values of the same size; the image says so below it' : 'Covered with grey boxes'],
@@ -2497,7 +2575,11 @@ customer service staff agent team people everyone nobody someone something nothi
     return out;
   }
   function buildInPlace() {
-    const toks = VSSynth.tokens(joinEmails(S.masks.filter(m => m.on && !underBlur(m)).map(m => Object.assign({}, m))).flatMap(splitAtColumns), S.words);
+    // A hidden QR code has no text to replace, and its squares would pass for a chart's shape and stay: it is blurred over
+    // whole, whichever way the user hid it (the finding's "Mask it" or a box drawn by hand).
+    const px = pixels(), hide = S.masks.filter(m => m.on), codes = px && window.VSLook ? VSLook.qrCodes({ width: px.W, height: px.H, data: px.d }).filter(c => hiddenShare(c, hide) > 0.6) : [];
+    const inCode = m => codes.some(c => hiddenShare(m, [c]) > 0.5);
+    const toks = VSSynth.tokens(joinEmails(S.masks.filter(m => m.on && !underBlur(m) && !inCode(m)).map(m => Object.assign({}, m))).flatMap(splitAtColumns), S.words);
     const values = VSSynth.local(toks, { fakeValue, axisFactors, safeWord: w => !classify(w) }, S.seed);
     // masks are in the reading copy's pixels; the replica is drawn on the full-size picture, so each box is scaled up
     const full = S.img.full || S.img, k = full.width / S.img.width;
@@ -2523,12 +2605,12 @@ customer service staff agent team people everyone nobody someone something nothi
     map.forEach((p, i) => {
       const m = toks[i].mask;
       // text the detector found (but could not read) is text: never left as it is
-      if (!m.text || m.text === '(table column)' || m.type === 'Unread text') return;
+      if (!m.text || m.text === '(table column)' || m.type === 'Unread text' || m.src === 'manual') return;   // nor a box drawn by hand
       const inside = S.words.filter(w => w.x + w.w / 2 > m.x && w.x + w.w / 2 < m.x + m.w && w.y + w.h / 2 > m.y && w.y + w.h / 2 < m.y + m.h);
       const minConf = inside.length ? Math.min(...inside.map(w => w.conf == null ? 100 : w.conf)) : 0;
       if (VSInpaint.looksLikeShape(im, S.img.width, S.img.height, m, medH, minConf, m.text)) Object.assign(p, { keep: true, synthetic: '' });
     });
-    const blurs = S.blurs.map(b => ({ x: b.x * k, y: b.y * k, w: b.w * k, h: b.h * k }));
+    const blurs = S.blurs.concat(codes.map(c => ({ x: c.x, y: c.y, w: c.w, h: c.h, code: true }))).map(b => ({ x: b.x * k, y: b.y * k, w: b.w * k, h: b.h * k, code: !!b.code }));
     const r = seededRandom(S.seed), res = VSInpaint.patch(full, map, { blurs, slantText: n => VSSynth.word(n > 9 ? 'Aaaaa ' + 'A' + 'a'.repeat(n - 7) : 'A' + 'a'.repeat(n - 1), r) });
     S.fid = { canvas: res.canvas, patches: res.patches };
     showInPlace();
@@ -2536,6 +2618,7 @@ customer service staff agent team people everyone nobody someone something nothi
   const KIND_NAMES = { date: 'Date (moved by the same made-up months as every date here)', number: 'Number or amount', client: 'Client name', person: 'Person', email: 'Email address', id: 'ID or code', text: 'Label', unread: 'Text that could not be read (a made-up label, or cleared)' };
   // What a hotspot tells: the synthetic value and why it is there. Never the hidden text.
   function describePatch(p) {
+    if (p.code) return ['QR code hidden', 'It was blurred over whole, so it cannot be scanned.', 'Made on this device'];
     if (p.kind === 'blur') return ['Blurred by you', 'This area was blurred on purpose, so the shape of its chart cannot be read.', 'Made on this device'];
     if (p.same) return ['Left as it was', 'A value that stays the same on the made-up scale (an axis starts at 0 in both).'];
     if (p.keep) return ['Left as it was', 'The reader took this part of a chart for text; it is not text, so it was not changed.'];
@@ -2634,5 +2717,5 @@ customer service staff agent team people everyone nobody someone something nothi
 
   // expose for tests
   window.__DSC = S;
-  S.test = { drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
+  S.test = { drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, lookAgain, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
 })();

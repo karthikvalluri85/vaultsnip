@@ -50,7 +50,8 @@ export async function reviewer() {
       const out = await page.evaluate(() => {
         const S = window.__DSC, input = S.test.layoutInput();
         return { width: input.image.width, height: input.image.height, words: input.words, masks: input.masks, gate: S.gate,
-          findings: S.flags.map((f) => ({ type: f.type, severity: f.severity, x: f.x, y: f.y, w: f.w, h: f.h })) };
+          // a finding for a whole column (web/lookagain.js) counts as its own boxes, never as the area between them
+          findings: S.flags.flatMap((f) => (f.parts || [f]).map((b) => ({ type: f.type, severity: f.severity, look: f.look, x: b.x, y: b.y, w: b.w, h: b.h }))) };
       });
       out.ms = Date.now() - t0;
       if (after) out.after = await after(page);

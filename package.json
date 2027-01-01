@@ -1,6 +1,6 @@
 {
   "name": "vaultsnip",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "private": true,
   "description": "Blur sensitive text in any screenshot, on your device, in seconds. Browser-only: masks names, numbers, emails and IDs and can replace them in place with synthetic text.",
   "homepage": "https://vaultsnip.pages.dev",
@@ -33,6 +33,7 @@
     "check": "node tools/check.mjs",
     "e2e": "node tools/e2e.mjs",
     "test:inplace": "node tests/e2e/inplace.e2e.mjs",
+    "test:lookagain": "node tests/e2e/lookagain.e2e.mjs",
     "bench:inplace": "node tools/synth-bench/gen.mjs --count 50 --seed 7 --out .bench/inplace && node tools/inplace-bench/run.mjs --dir .bench/inplace",
     "build": "bash build.sh",
     "maps": "python3 tools/maps/build_maps.py",

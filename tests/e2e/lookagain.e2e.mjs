@@ -1,0 +1,170 @@
+// End-to-end test of what the check asks about (web/lookagain.js) and of the "Have you looked it over?" prompt: an invented
+// dashboard with a QR code, year-like values and names made of safe words must not pass unasked, in a single review, in
+// batch mode or in the desktop app; each decision must hold; and an ordinary dashboard must not be asked about.
+// Usage: node tests/e2e/lookagain.e2e.mjs   (PW_CHROMIUM: a preinstalled browser; OUT=dir keeps the pictures)
+import { createServer } from 'node:http';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join, extname, dirname, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const web = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'web');
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.gz': 'application/gzip', '.wasm': 'application/wasm' };
+const HEADERS = Object.fromEntries((await readFile(join(web, '_headers'), 'utf8')).split(/\r?\n/).filter(l => /^\s+[\w-]+:/.test(l)).map(l => { const i = l.indexOf(':'); return [l.slice(0, i).trim().toLowerCase(), l.slice(i + 1).trim()]; }));
+const server = createServer(async (req, res) => {
+  const file = normalize(decodeURIComponent(new URL(req.url, 'http://x').pathname)).replace(/^([/\\])+/, '') || 'index.html';
+  try { const body = await readFile(join(web, file)); res.writeHead(200, { ...HEADERS, 'content-type': TYPES[extname(file)] || 'application/octet-stream' }); res.end(body); }
+  catch { res.writeHead(404); res.end('not found'); }
+});
+await new Promise(r => server.listen(0, r));
+const base = `http://127.0.0.1:${server.address().port}/`;
+
+// A real QR code (https://example.com/invoice/88231?customer=Priya), one row of modules a hex number behind a leading 1
+const QR = ['3fc6cfa7f','3048e9141','3758ac95d','375a5345d','375cac25d','305439d41','3fd55557f','201824900','37c4b847c','2c184326f','28df358d4','2fb353cde','2249066b8','2d21f1c4b','24638acea','243657ccc','2b648a3b1','3e310e26f','2ed4398f4','333d7ddbf','3a7f73498','3cbf6c345','31fe7959a','3788a0bac','32e8685f8','201057917','3fc435b54','305fc3f1d','3751e69f8','37557999f','3752460ec','304b13e9c','3fd24a7aa'].map(h => parseInt(h, 16).toString(2).slice(1));
+const qrSvg = (size, x, y) => `<svg style="position:absolute;left:${x}px;top:${y}px;background:#fff" width="${size}" height="${size}" viewBox="-4 -4 ${QR.length + 8} ${QR.length + 8}" shape-rendering="crispEdges">${QR.map((r, j) => [...r].map((v, i) => (v === '1' ? `<path d="M${i} ${j}h1v1h-1z"/>` : '')).join('')).join('')}</svg>`;
+const tableHtml = (rows, x, y) => `<table style="position:absolute;left:${x}px;top:${y}px;border-spacing:0">${rows.map((r, i) => '<tr>' + r.map(c => `<td style="padding:7px 44px 7px 0;${i ? '' : 'font-weight:bold'}">${c}</td>`).join('') + '</tr>').join('')}</table>`;
+const pageHtml = body => `<body style="margin:0;background:#fff;font:16px Arial,'Liberation Sans',sans-serif;color:#222;width:1200px;height:640px;position:relative">${body}</body>`;
+const RISKY = pageHtml('<h2 style="position:absolute;left:30px;top:10px">Customer Accounts Overview</h2>'
+  + tableHtml([['Customer', 'Owner', 'Birth Year', 'Headcount', 'Status'], ['Target', 'April Price', '1987', '2048', 'Active'], ['Chase', 'May Close', '1991', '1950', 'Churned'], ['Delta', 'Will Banks', '1975', '2011', 'Active'], ['Best Buy', 'Jordan West', '1969', '2035', 'Overdue'], ['Acme Foods', 'Priya Nair', '2001', '1999', 'Active']], 40, 80) + qrSvg(230, 860, 330));
+const PLAIN = pageHtml('<h2 style="position:absolute;left:30px;top:10px">Sales Performance 2026</h2>'
+  + tableHtml([['Region', 'Customer Segment', 'Launch Year', 'Status'], ['EMEA', 'Retail', '2019', 'Active'], ['APAC', 'Online', '2023', 'Active'], ['AMER', 'Direct', '2016', 'Closed'], ['LATAM', 'Partner', '2021', 'Active']], 40, 80)
+  + tableHtml([['Year', 'Sales'], ['2024', '$1,204'], ['2025', '$1,388'], ['2026', '$1,410']], 40, 330));
+
+let failures = 0;
+const check = (cond, msg) => { console.log(`  ${cond ? '✓' : '✗'} ${msg}`); if (!cond) failures++; };
+const browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {});
+const shoot = async html => { const p = await browser.newPage({ viewport: { width: 1200, height: 640 } }); await p.setContent(html); const b = await p.screenshot(); await p.close(); return b; };
+const keep = async (name, buf) => { if (process.env.OUT) await writeFile(join(process.env.OUT, name), buf); return buf; };
+const risky = await keep('risky.png', await shoot(RISKY)), plain = await keep('plain.png', await shoot(PLAIN));
+const file = (buffer, name) => ({ name, mimeType: 'image/png', buffer });
+const pageErrors = [], offsite = [];
+async function open(init) {
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 1000 }, permissions: ['clipboard-read', 'clipboard-write'] });
+  const page = await ctx.newPage();
+  page.on('pageerror', e => pageErrors.push(e.message));
+  page.on('request', r => { const u = r.url(); if (!u.startsWith(base) && !/^(data|blob|about):/.test(u)) offsite.push(u); });
+  if (init) await page.addInitScript(init);
+  await page.goto(base);
+  return page;
+}
+const settled = page => page.waitForFunction(() => ['pass', 'review', 'blocked'].includes(window.__DSC.gate), null, { timeout: 300000 });
+const flags = page => page.evaluate(() => window.__DSC.flags.filter(f => !f.resolved).map(f => ({ look: f.look, text: f.text, n: f.parts && f.parts.length, sev: f.severity })));
+const strip = page => page.locator('#strip b').textContent();
+const canvasPng = async (page, which) => Buffer.from((await page.evaluate(w => (w === 'masked' ? window.__DSC.test.maskedCanvas(1) : window.__DSC.fid.canvas).toDataURL('image/png').split(',')[1], which)), 'base64');
+const qrsIn = (page, which) => page.evaluate(w => { const c = w === 'masked' ? window.__DSC.test.maskedCanvas(1) : window.__DSC.fid.canvas; return VSLook.qrCodes(c.getContext('2d').getImageData(0, 0, c.width, c.height)).length; }, which);
+const choose = (page, look, act) => page.evaluate(([l, a]) => { const S = window.__DSC, f = S.flags.find(x => x.look === l && !x.resolved); const el = [...document.querySelectorAll('#flags .flag')].find(d => d.querySelector('code').textContent === f.text); el.querySelector(`[data-act=${a}]`).click(); }, [look, act]);
+
+try {
+  const page = await open();
+  console.log('The quick copy, before the deeper checks finish');
+  await page.locator('#file').setInputFiles(file(risky, 'Acme_QBR.png'));
+  await page.waitForFunction(() => window.__DSC.gate === 'quick', null, { timeout: 120000, polling: 30 });
+  await page.click('#btn-strip-copy');
+  check(await page.locator('#dlg-look').isVisible() && /still running/.test(await page.locator('#look-note').textContent()), 'the first copy asks "Have you looked it over?" and says the checks are still running');
+  check(await page.locator('#look-img').evaluate(i => i.src.startsWith('data:image/png') && i.decode().then(() => i.naturalWidth > 1000)), 'it shows the masked image itself');
+  await page.click('#btn-look-no');
+  check(!(await page.locator('#toast').isVisible()), '"Keep reviewing" copies nothing');
+  await page.click('#btn-strip-copy'); await page.click('#btn-look-yes');
+  await page.waitForFunction(() => /copied/i.test(document.getElementById('toast').textContent), null, { timeout: 20000 });
+  check(true, '"Yes, copy it" copies');
+  await settled(page);
+
+  console.log('What the check asks about');
+  const f = await flags(page), by = k => f.filter(x => x.look === k);
+  check(await page.evaluate(() => window.__DSC.gate) !== 'pass' && /to review|still readable/.test(await strip(page)), `the picture does not pass unasked (${await strip(page)})`);
+  check(by('qr').length === 1, 'the QR code is one finding');
+  check(by('year').some(x => /^Birth Year/.test(x.text) && x.n === 5) && by('year').some(x => /^Headcount/.test(x.text) && x.n === 5), `years of birth and headcounts are one finding a column (${by('year').map(x => x.text).join(' | ')})`);
+  check(by('name').some(x => /^Customer:.*Target.*Delta.*Best Buy/.test(x.text)), `Target, Delta and Best Buy are asked about (${by('name').map(x => x.text).join(' | ')})`);
+  check(by('name').some(x => /^Owner:.*May Close/.test(x.text)), 'and "May Close" under Owner');
+  if (process.env.OUT) await page.screenshot({ path: join(process.env.OUT, 'review.png'), fullPage: true });
+  await page.click('#btn-strip-dl');
+  check(await page.locator('#dlg-look').isVisible() && /your decision/.test(await page.locator('#look-note').textContent()), 'a yes given too early is asked for again once the checks are done, naming what is open');
+  await page.keyboard.press('Escape');
+  check(!(await page.locator('#dlg-look').isVisible()), 'Escape closes the prompt');
+
+  console.log('Decisions hold');
+  await choose(page, 'name', 'keep');   // Customer names kept, on purpose
+  await page.evaluate(() => { const S = window.__DSC, q = S.flags.find(x => x.look === 'qr'); S.blurs.push({ x: q.x - 5, y: q.y - 5, w: q.w + 10, h: q.h + 10 }); });
+  // a click that blurs nothing new still goes through the blur tool, as a drag would
+  const wrap = await page.evaluate(() => { const S = window.__DSC; S.blurs.pop(); const q = S.flags.find(x => x.look === 'qr'); return { x: q.x, y: q.y, w: q.w, h: q.h, W: S.img.width, H: S.img.height }; });
+  await page.click('#t-blur');
+  const drag = async () => { await page.locator('#review-canvas').scrollIntoViewIfNeeded(); const r = await page.locator('#review-canvas').boundingBox(), kx = r.width / wrap.W, ky = r.height / wrap.H; await page.mouse.move(r.x + (wrap.x - 6) * kx, r.y + (wrap.y - 6) * ky); await page.mouse.down(); await page.mouse.move(r.x + (wrap.x + wrap.w / 2) * kx, r.y + (wrap.y + wrap.h / 2) * ky); await page.mouse.move(r.x + (wrap.x + wrap.w + 6) * kx, r.y + (wrap.y + wrap.h + 6) * ky); await page.mouse.up(); return { x: r.x + (wrap.x + wrap.w / 2) * kx, y: r.y + (wrap.y + wrap.h / 2) * ky }; };
+  const mid = await drag();
+  check(!(await flags(page)).some(x => x.look === 'qr') && await qrsIn(page, 'masked') === 0, 'blurring over the QR code settles it');
+  await keep('blurred.png', await canvasPng(page, 'masked'));
+  await page.mouse.click(mid.x, mid.y);
+  check((await flags(page)).some(x => x.look === 'qr'), 'taking the blur away asks again');
+  await page.click('#btn-hide-unsure');
+  check(await page.evaluate(() => window.__DSC.gate) === 'pass' && await strip(page) === 'No readable text found', `"Hide everything uncertain" hides the rest, and the strip says what was checked (${await strip(page)})`);
+  check(/Check names, years and QR codes yourself/.test(await page.locator('#strip > span').textContent()), 'and what was not');
+  check(await qrsIn(page, 'masked') === 0, 'no QR code is left in the masked image');
+  const rf = await page.evaluate(async () => (await window.__DSC.test.receiptFacts()).rows.find(r => r[0] === 'Pre-flight check')[1]);
+  check(/kept as not sensitive/.test(rf) && /hidden/.test(rf), `the receipt counts both decisions (${rf.slice(-70)})`);
+  // what stands in the masked image and the replica instead of each year, over many seeds and after the policy is applied again
+  const same = () => page.evaluate(() => { const S = window.__DSC, ys = S.masks.filter(m => m.on && /^(19|20)\d\d$/.test(m.text || '')); const out = []; for (let s = 0; s < 300; s++) ys.forEach(m => { if (S.test.fakeValue(m.text, s) === m.text) out.push(m.text); }); return { n: ys.length, left: [...new Set(out)] }; });
+  const y1 = await same();
+  check(y1.n === 10 && !y1.left.length, `a masked year is replaced by another number, never by itself (${y1.n} masked; ${y1.left.join(', ') || 'none'} unchanged)`);
+  await page.click('#btn-reapply');
+  await page.waitForFunction(() => window.__DSC.gate === 'running', null, { timeout: 10000 }).catch(() => {});
+  await settled(page);
+  const y2 = await same();
+  check(y2.n === 10 && !y2.left.length, `also after the policy is applied again (${y2.left.join(', ') || 'none'} unchanged)`);
+  await keep('masked.png', await canvasPng(page, 'masked'));
+  await page.click('#btn-recheck');
+  await page.waitForFunction(() => window.__DSC.gate === 'running', null, { timeout: 10000 }).catch(() => {});
+  await settled(page);
+  check(!(await flags(page)).some(x => x.look), `running the check again does not ask again (${JSON.stringify(await flags(page))})`);
+  await page.evaluate(() => { const S = window.__DSC; if (S.gate !== 'pass') S.test.hideUncertain(); });
+
+  console.log('The replica');
+  await page.evaluate(() => document.getElementById('btn-send').onclick()); await page.check('#pf-ok'); await page.click('#btn-confirm');
+  await page.waitForFunction(() => window.__DSC.fid && !document.getElementById('s-replica').hidden, null, { timeout: 60000 });
+  await keep('replica.png', await canvasPng(page, 'replica'));
+  check(await qrsIn(page, 'replica') === 0, 'the hidden QR code is not in the replica');
+  const outside = await page.evaluate(() => { const S = window.__DSC, W = S.img.width, H = S.img.height, a = S.img.getContext('2d').getImageData(0, 0, W, H).data, b = S.fid.canvas.getContext('2d').getImageData(0, 0, W, H).data; let n = 0;
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; if ((a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) && !S.fid.patches.some(p => x >= Math.floor(p.x) && x < Math.ceil(p.x + p.w) && y >= Math.floor(p.y) && y < Math.ceil(p.y + p.h))) n++; } return n; });
+  check(outside === 0, `every pixel outside the hidden parts is the original's (${outside} differ)`);
+
+  console.log('A box drawn by hand over the QR code');
+  await page.evaluate(() => { const S = window.__DSC; S.masks = S.masks.filter(m => !/QR/.test(m.text || '')); const q = VSLook.qrCodes(S.img.getContext('2d').getImageData(0, 0, S.img.width, S.img.height))[0]; S.masks.push({ x: q.x, y: q.y, w: q.w, h: q.h, type: 'Added by you', text: '(drawn box)', on: true, src: 'manual' }); S.test.buildInPlace(); });
+  await keep('replica-drawn.png', await canvasPng(page, 'replica'));
+  check(await qrsIn(page, 'replica') === 0, 'is not undone by the replica either');
+
+  console.log('An ordinary dashboard');
+  await page.evaluate(() => { window.__DSC.fid = null; });
+  await page.locator('#file').setInputFiles(file(plain, 'plain.png'));
+  await page.waitForFunction(() => window.__DSC.gate === 'quick', null, { timeout: 120000, polling: 30 });
+  await settled(page);
+  check(!(await flags(page)).some(x => x.look), `years, segments and regions are not asked about (${(await flags(page)).filter(x => x.look).map(x => x.text).join(' | ') || 'none'})`);
+  await page.evaluate(() => { const S = window.__DSC; if (S.gate !== 'pass') S.test.hideUncertain(); });
+  await page.click('#btn-strip-dl');
+  const asked = await page.locator('#dlg-look').isVisible();
+  const [d1] = await Promise.all([page.waitForEvent('download'), page.click('#btn-look-yes')]);
+  const [d2] = await Promise.all([page.waitForEvent('download'), page.click('#btn-strip-dl')]);
+  check(asked && d1 && d2, 'a new picture is asked about once; after the yes, downloads go straight through');
+
+  console.log('Batch mode');
+  const run = async hide => page.evaluate(async h => { document.getElementById('batch-hide').checked = h; await window.__DSC.test.runBatch(); return { text: document.getElementById('batch-status').textContent, held: document.querySelectorAll('#batch-held button').length }; }, hide);
+  await page.evaluate(() => document.getElementById('dlg-batch').showModal());
+  await page.locator('#batch-file').setInputFiles([file(risky, 'risky.png')]);
+  const b1 = await run(false);
+  check(b1.held === 1 && /0 images passed/.test(b1.text), `the risky picture is held back for review (${b1.text})`);
+  const b2 = await run(true);
+  check(b2.held === 0 && /1 image passed/.test(b2.text) && await qrsIn(page, 'masked') === 0, `with "Hide everything the check is unsure of" it passes with the QR code hidden (${b2.text})`);
+
+  console.log('The desktop app (its shell simulated)');
+  const desk = await open(() => { window.__copies = []; window.__TAURI__ = { core: { invoke: async (c, a) => { if (c === 'copy_png') window.__copies.push(a.dataUrl.length); } }, event: { listen: async () => () => {} } }; });
+  await desk.locator('#file').setInputFiles(file(risky, 'risky.png'));
+  await desk.waitForFunction(() => window.__DSC.gate === 'quick', null, { timeout: 120000, polling: 30 });
+  await settled(desk); await desk.waitForTimeout(500);
+  check(await desk.evaluate(() => window.__copies.length) === 0, 'nothing goes to the clipboard while something is open');
+  await desk.evaluate(() => window.__DSC.test.hideUncertain());
+  await desk.waitForFunction(() => window.__copies.length === 1, null, { timeout: 10000 }).catch(() => {});
+  check(await desk.evaluate(() => window.__copies.length) === 1, 'it is copied once everything is settled');
+
+  check(!pageErrors.length, `no page errors (${pageErrors.slice(0, 3).join(' | ') || 'none'})`);
+  check(!offsite.length, `no request left the site (${offsite.slice(0, 3).join(', ') || 'none'})`);
+} catch (e) { failures++; console.error('  ✗ ' + (e && e.stack || e)); }
+await browser.close(); server.close();
+console.log(failures ? `\n${failures} failed` : '\nAll good');
+process.exit(failures ? 1 : 0);

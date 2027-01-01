@@ -50,7 +50,7 @@ measure on your own screenshots, privately: `npm run bench:real:label`.
 ```
 paste → quick local OCR → mask everything except an allowlist → first masked image on screen (seconds)
       → small-print OCR, on-device name check and unread-text check (background, only add masks)
-      → independent six-pass re-scan → strip turns green, amber or red → you look, then copy
+      → independent six-pass re-scan → strip turns green, amber or red → you look, then copy (the first copy asks)
       → optional in-place replica: hidden text wiped from the background and redrawn with synthetic text
 ```
 
@@ -79,6 +79,7 @@ For BI teams and consultants there is more under the hood than the three steps: 
 | On-device name check (AI) | ✅ a 19 MB PII model in a Web Worker masks safe words used as names ("May Chen", "Delta Airlines"); only adds masks; can be switched off |
 | Unread-text check (AI) | ✅ two small PP-OCRv5 models (5 MB and 7 MB) find every patch of text and read it again line by line, and mask any the reader missed or could not vouch for; only adds masks; can be switched off |
 | Independent re-scan gate (Nothing found / Review / Blocked) | ✅ six independent re-reads of the masked image, plus one-click **Hide everything uncertain**; each finding shows a close-up of the image as it would be shared, likely leaks first and probable chart marks last, and M / K step through them from the keyboard; digits read from chart shapes where no text was found are set aside (counted, and shown on request) |
+| Asks about what the check cannot judge | ✅ QR codes, year-like numbers that look like values (a headcount of 2048, a year of birth) and names made of safe words ("Target", "Best Buy" under *Customer*) are findings to review, one for a whole column |
 | Review: click to toggle, drag to add masks | ✅ |
 | **Blur a chart** | ✅ drag over any chart whose shape is confidential: it becomes a soft wash of its own colours in the masked image and the replica, so bar lengths, trends and proportions cannot be read; click it to undo; the receipt counts blurred areas. **Blur all charts** finds every chart on the device (by its colours, or for charts in greys by how they stand out from their panel) and blurs them in one click |
 | Customer comments: keep the wording of verbatims, mask the names, emails and numbers inside them | ✅ opt-in |
