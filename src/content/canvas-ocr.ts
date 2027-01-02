@@ -1,7 +1,8 @@
 /**
- * Canvas redaction on the live page (Feature 3). Charts in Power BI, Tableau, ECharts and Chart.js are
- * <canvas> elements, so their text is not in the DOM. This reads each canvas's pixels, has the extension
+ * Chart redaction on the live page (Feature 3). Charts are <canvas> elements (Tableau, ECharts, Chart.js), SVG drawings
+ * (Power BI, Highcharts, D3), pictures, or whole reports in a frame. This takes each one's pixels, has the extension
  * read and classify the text (OCR + the app's masking rules, in an offscreen document), and blurs what it flags.
+ * Only a canvas may give its own pixels; everything else, frames from other sites included, is read in tab screenshots.
  *
  * The blur is drawn on an overlay canvas above each chart, not into the chart's own context: chart
  * libraries redraw on every hover, animation or resize, which would wipe it; WebGL canvases have no 2D
@@ -9,16 +10,18 @@
  * The "blur" first shrinks each region to a few pixels, so the glyph shapes are gone, not just softened:
  * a plain blur over known fonts can be reversed by brute force.
  */
+import { ALLOW_WORDS } from '../shared/allowlist';
+import { classify } from '../shared/classify';
 import type { CaptureReply, MaskBox, OcrImage, OcrReply, ToBackground } from '../background/canvas-protocol';
 
 /* ---------------- pure geometry (unit-tested) ---------------- */
 
 export interface Rect { x: number; y: number; w: number; h: number }
 
-/** How image pixels map onto the canvas's CSS box: css = image * scale + offset. */
-export interface ImageMap { scale: number; offX: number; offY: number }
+/** How image pixels map onto the canvas's CSS box: css = image * scale + offset. `scaleY` when a chart is stretched. */
+export interface ImageMap { scale: number; scaleY?: number; offX: number; offY: number }
 
-export const toCss = (b: Rect, m: ImageMap): Rect => ({ x: b.x * m.scale + m.offX, y: b.y * m.scale + m.offY, w: b.w * m.scale, h: b.h * m.scale });
+export const toCss = (b: Rect, m: ImageMap): Rect => { const ky = m.scaleY ?? m.scale; return { x: b.x * m.scale + m.offX, y: b.y * ky + m.offY, w: b.w * m.scale, h: b.h * ky }; };
 
 /**
  * The part of a canvas (CSS rect in the viewport) visible in a tab screenshot, in screenshot pixels,
@@ -69,6 +72,8 @@ export const unionBox = (a: Rect | null, b: Rect | null): Rect | null => {
   return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
 };
 
+export const meets = (a: Rect, b: Rect): boolean => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
 /** What is left of some boxes once `hole` is taken out of them. Slivers thinner than `min` are dropped. */
 export function subtract(boxes: readonly Rect[], hole: Rect, min = 0): Rect[] {
   return boxes.flatMap((b) => {
@@ -112,6 +117,9 @@ export function pixelDelta(a: ArrayLike<number>, b: ArrayLike<number>): number {
 
 const KEY = '__vaultsnipCanvas';
 const MIN_W = 40, MIN_H = 20;
+/** What can show a chart. Pictures and SVG drawings without text are also used for icons, so those count from this size. */
+const KINDS = 'canvas,svg,img,iframe,frame,object,embed';
+const PICTURE_W = 120, PICTURE_H = 60;
 // How often charts are checked for redraws (a 32×32 thumbnail each): the longest new text can show before it is hidden.
 const WATCH_MS = 300;
 // A chart whose pixels the page does not give away (WebGL, or a picture from another site in it) can only be watched with
@@ -122,10 +130,13 @@ const TAB_SIG = 128;
 const WHOLE: Rect = { x: 0, y: 0, w: 1, h: 1 };
 
 interface Target {
-  canvas: HTMLCanvasElement;
+  /** The chart: a canvas, an SVG drawing, a picture or a frame. */
+  canvas: Element;
   overlay: HTMLCanvasElement;
   /** Masks in CSS pixels relative to the canvas box, with the source pixels behind each. */
   masks: { box: Rect; img: HTMLImageElement; map: ImageMap }[];
+  /** For an SVG: the words in it that are not safe, taken from the page itself, so no picture is needed to hide them. */
+  words: Rect[];
   size: { w: number; h: number };
   signature: Uint8ClampedArray | null;
   busy: boolean;
@@ -142,13 +153,18 @@ interface Target {
   at: Rect | null;
   /** Failed reads since the chart was covered; after 3 it waits for the user to run the blur again. */
   tries: number;
+  /** Counts the changes the page announced (new text in an SVG, a picture or frame that loaded again). */
+  rev: number;
+  /** Looked at a second time since it was last read. */
+  checked: boolean;
 }
 
 interface State { stop(): void }
 
 /** One canvas image sent for OCR. `fromTab`: cropped from a tab screenshot (so it shows any overlay on top). */
 interface Shot {
-  c: HTMLCanvasElement; image: OcrImage; map: ImageMap; fromTab: boolean;
+  c: Element; image: OcrImage; map: ImageMap; fromTab: boolean;
+  rev: number;
   /** The chart's size when the picture was taken, and its thumbnail then: what was read, not what it shows by the time the reading ends. */
   size: { w: number; h: number };
   signature: Uint8ClampedArray | null;
@@ -159,21 +175,69 @@ interface Shot {
 
 const send = <T>(msg: ToBackground): Promise<T> => chrome.runtime.sendMessage(msg);
 
-function allCanvases(root: Document | ShadowRoot | Element, out: HTMLCanvasElement[] = [], visit: (root: Node) => void = () => {}): HTMLCanvasElement[] {
+function allCharts(root: Document | ShadowRoot | Element, out: Element[] = [], visit: (root: Node) => void = () => {}): Element[] {
   visit(root);
-  root.querySelectorAll('canvas').forEach((c) => out.push(c));
-  if (root instanceof Element && root.shadowRoot) allCanvases(root.shadowRoot, out, visit);
-  root.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) allCanvases(el.shadowRoot, out, visit); });
+  root.querySelectorAll(KINDS).forEach((c) => out.push(c));
+  if (root instanceof Element && root.shadowRoot) allCharts(root.shadowRoot, out, visit);
+  root.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) allCharts(el.shadowRoot, out, visit); });
   return out;
 }
 
-function visibleRect(c: HTMLCanvasElement): Rect | null {
+const isCanvas = (c: Element): c is HTMLCanvasElement => c instanceof HTMLCanvasElement;
+/** A page inside the page: what happens in it is not announced, and it can scroll without this page knowing. */
+const isFrame = (c: Element) => /^(iframe|frame|object|embed)$/.test(c.localName);
+
+/** A chart's box in the viewport. An SVG told to show what overflows it is as large as what it draws. */
+function boxOf(c: Element): Rect {
   const r = c.getBoundingClientRect();
-  if (r.width < MIN_W || r.height < MIN_H) return null;
+  let x0 = r.left, y0 = r.top, x1 = r.right, y1 = r.bottom;
+  if (c instanceof SVGSVGElement && getComputedStyle(c).overflow === 'visible') {
+    for (const k of c.children) {
+      const b = k.getBoundingClientRect();
+      if (b.width || b.height) { x0 = Math.min(x0, b.left); y0 = Math.min(y0, b.top); x1 = Math.max(x1, b.right); y1 = Math.max(y1, b.bottom); }
+    }
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+function visibleRect(c: Element): Rect | null {
+  const plain = c.getBoundingClientRect();
+  if (!plain.width && !plain.height) return null;
+  const r = boxOf(c);
+  if (r.w < MIN_W || r.h < MIN_H) return null;
+  if (c instanceof SVGElement && c.ownerSVGElement) return null;   // part of a drawing that is read whole
+  if ((c instanceof SVGElement || c.localName === 'img') && (r.w < PICTURE_W || r.h < PICTURE_H)
+    && ![...c.querySelectorAll('text,foreignObject')].some((t) => /\S/.test(t.textContent ?? ''))) return null;
   const s = getComputedStyle(c);
   if (s.visibility === 'hidden' || s.display === 'none' || +s.opacity === 0) return null;
-  return { x: r.left, y: r.top, w: r.width, h: r.height };
+  return r;
 }
+
+/** Turned, mirrored or in perspective: its own pixels do not lie on the page the way they lie in the canvas. */
+function turned(c: Element): boolean {
+  for (let n: Node | null = c; n; n = n instanceof ShadowRoot ? n.host : n.parentNode) {
+    if (!(n instanceof Element)) continue;
+    const s = getComputedStyle(n);
+    if (s.rotate !== 'none' || s.perspective !== 'none') return true;
+    if (s.transform === 'none') continue;
+    const m = new DOMMatrixReadOnly(s.transform);
+    if (!m.is2D || Math.abs(m.b) > 1e-3 || Math.abs(m.c) > 1e-3 || m.a <= 0 || m.d <= 0) return true;
+  }
+  return false;
+}
+
+/** Where a canvas's pixels lie inside its box (a border and padding push them in); null when that cannot be told. */
+function pixelBox(c: HTMLCanvasElement): Rect | null {
+  const s = getComputedStyle(c), r = c.getBoundingClientRect();
+  if (s.objectFit !== 'fill' || turned(c)) return null;
+  const n = (v: string) => parseFloat(v) || 0, kx = r.width / (c.offsetWidth || r.width), ky = r.height / (c.offsetHeight || r.height);
+  const l = (n(s.borderLeftWidth) + n(s.paddingLeft)) * kx, t = (n(s.borderTopWidth) + n(s.paddingTop)) * ky;
+  const w = r.width - l - (n(s.borderRightWidth) + n(s.paddingRight)) * kx, h = r.height - t - (n(s.borderBottomWidth) + n(s.paddingBottom)) * ky;
+  return w > 1 && h > 1 ? { x: l, y: t, w, h } : null;
+}
+
+/** When a screenshot would not show this page, or not at the scale the charts are measured in (pinched larger). */
+const blind = () => document.hidden || (window.visualViewport?.scale ?? 1) > 1.01;
 
 interface Place { rect: Rect; clip: Rect; reach: Rect }
 const meet = (a: Rect, x0: number, y0: number, x1: number, y1: number): Rect => {
@@ -184,7 +248,7 @@ const meet = (a: Rect, x0: number, y0: number, x1: number, y1: number): Rect => 
  * Where a chart is, in viewport pixels: its box, the part on screen (inside the window and every element that clips or
  * scrolls it), and the part that scrolling could bring on screen. null when it is not on screen.
  */
-function onScreen(c: HTMLCanvasElement): Place | null {
+function onScreen(c: Element): Place | null {
   const rect = visibleRect(c);
   if (!rect) return null;
   const page = document.scrollingElement ?? document.documentElement, INF = 1e7;
@@ -213,7 +277,8 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
 }
 
 /** Small grey-level thumbnail, for noticing a redraw. null when the canvas cannot be read (tainted). */
-function signature(c: HTMLCanvasElement): Uint8ClampedArray | null {
+function signature(c: Element): Uint8ClampedArray | null {
+  if (!isCanvas(c)) return null;
   try {
     const t = document.createElement('canvas');
     t.width = SIG; t.height = SIG;
@@ -225,12 +290,58 @@ function signature(c: HTMLCanvasElement): Uint8ClampedArray | null {
   }
 }
 
-/** The canvas's own pixels, or null when they cannot be read: tainted by cross-origin images, or WebGL that reads back blank. */
-function ownPixels(c: HTMLCanvasElement): { url: string; sig: Uint8ClampedArray } | null {
+/** The colour behind a chart: the nearest opaque background, white if there is none. */
+function behind(c: Element): string {
+  for (let n: Node | null = c; n; n = n instanceof ShadowRoot ? n.host : n.parentNode) {
+    if (!(n instanceof Element)) continue;
+    const s = getComputedStyle(n).backgroundColor;
+    if (/^rgb\(/.test(s)) return s;
+  }
+  return '#fff';
+}
+
+const ALLOW = new Set(ALLOW_WORDS), seenWords = new Map<string, boolean>();
+function isSensitive(word: string): boolean {
+  let v = seenWords.get(word);
+  if (v === undefined) { if (seenWords.size > 5000) seenWords.clear(); seenWords.set(word, v = !!classify(word, { allow: ALLOW })); }
+  return v;
+}
+/** The words of an SVG's own text that are not safe, as boxes relative to the drawing. Same rules as the reader's words. */
+function svgWords(c: Element, limit = Infinity): Rect[] | null {
+  if (!(c instanceof SVGElement)) return [];
+  const at = boxOf(c), out: Rect[] = [], range = document.createRange();
+  const walk = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+  let n: Node | null, count = 0;
+  while ((n = walk.nextNode())) {
+    const text = n.nodeValue ?? '', p = n.parentElement;
+    if (!/\S/.test(text) || !p || /^(title|desc|style|script|metadata)$/.test(p.localName)) continue;
+    if (++count > limit) return null;
+    for (const m of text.matchAll(/\S+/g)) {
+      if (!isSensitive(m[0])) continue;
+      range.setStart(n, m.index); range.setEnd(n, m.index + m[0].length);
+      let b = range.getBoundingClientRect();
+      if (!b.width || !b.height) b = p.getBoundingClientRect();
+      if (b.width && b.height) out.push({ x: b.left - at.x - 2, y: b.top - at.y - 1, w: b.width + 4, h: b.height + 2 });
+    }
+  }
+  return out;
+}
+
+/** The canvas's own pixels, on the colour behind it, or null when they cannot be read: tainted by cross-origin images, or WebGL that reads back blank. */
+function ownPixels(c: Element): { url: string; sig: Uint8ClampedArray; at: Rect } | null {
+  if (!isCanvas(c)) return null;
   try {
+    const at = pixelBox(c);
+    if (!at) return null;
     const sig = signature(c);
     if (!sig || !inked(sig)) return null; // fully transparent: WebGL without preserveDrawingBuffer
-    return { url: c.toDataURL('image/png'), sig };
+    // Many charts are drawn on nothing, and light text on a dark page would be lost on white. The blur is made from this
+    // picture too, and a see-through one would let the text show through it.
+    const flat = document.createElement('canvas'); flat.width = c.width; flat.height = c.height;
+    const x = flat.getContext('2d')!;
+    x.fillStyle = behind(c); x.fillRect(0, 0, c.width, c.height);
+    x.drawImage(c, 0, 0);
+    return { url: flat.toDataURL('image/png'), sig, at };
   } catch {
     return null;
   }
@@ -250,8 +361,9 @@ function thumb(src: HTMLCanvasElement, x: number, y: number, w: number, h: numbe
   return c.getImageData(0, 0, TAB_SIG, TAB_SIG).data;
 }
 
-function paint(t: Target): void {
-  const r = t.canvas.getBoundingClientRect();
+/** `bare`: for the screenshot that reads a chart again, without the covers, and with the blur only where nothing changed. */
+function paint(t: Target, bare = false): void {
+  const box = boxOf(t.canvas), r = { width: box.w, height: box.h };
   const dpr = devicePixelRatio || 1;
   const o = t.overlay;
   o.width = Math.max(1, Math.round(r.width * dpr));
@@ -261,10 +373,11 @@ function paint(t: Target): void {
   ctx.clearRect(0, 0, r.width, r.height);
   const tiny = document.createElement('canvas');
   const tctx = tiny.getContext('2d')!;
-  for (const { box, img, map } of t.masks) {
+  const covers = t.cover.map((c) => ({ x: c.x * r.width, y: c.y * r.height, w: c.w * r.width, h: c.h * r.height }));
+  for (const { box, img, map } of bare ? t.masks.filter((m) => !covers.some((c) => meets(c, m.box))) : t.masks) {
     // Source pixels behind the box, in image coordinates.
-    const sx = (box.x - map.offX) / map.scale, sy = (box.y - map.offY) / map.scale;
-    const sw = box.w / map.scale, sh = box.h / map.scale;
+    const ky = map.scaleY ?? map.scale, sx = (box.x - map.offX) / map.scale, sy = (box.y - map.offY) / ky;
+    const sw = box.w / map.scale, sh = box.h / ky;
     // About one pixel per 12 CSS px: text becomes a few colour blocks, with nothing left to recover.
     tiny.width = Math.max(1, Math.round(box.w / 12));
     tiny.height = Math.max(1, Math.round(box.h / 12));
@@ -274,14 +387,19 @@ function paint(t: Target): void {
     ctx.beginPath();
     ctx.rect(box.x, box.y, box.w, box.h);
     ctx.clip();
-    // Opaque base first, so the blur's soft edge never lets the text show through.
+    // Opaque base first: a box can reach past the edge of the picture, where there is nothing to draw, and the blur has a
+    // soft edge. Neither may let the text show through.
+    ctx.fillStyle = '#c3c8cf';
+    ctx.fillRect(box.x, box.y, box.w, box.h);
     ctx.drawImage(tiny, 0, 0, tiny.width, tiny.height, box.x, box.y, box.w, box.h);
     ctx.filter = `blur(${Math.max(2, Math.min(box.h, box.w) / 4)}px)`;
     ctx.drawImage(tiny, 0, 0, tiny.width, tiny.height, box.x - 4, box.y - 4, box.w + 8, box.h + 8);
     ctx.restore();
   }
-  for (const part of t.cover) {
-    const c = { x: part.x * r.width, y: part.y * r.height, w: part.w * r.width, h: part.h * r.height };
+  ctx.fillStyle = '#c3c8cf';
+  for (const w of t.words) ctx.fillRect(w.x, w.y, w.w, w.h);
+  if (bare) return;
+  for (const c of covers) {
     ctx.fillStyle = '#8a9099';
     ctx.fillRect(c.x, c.y, c.w, c.h);
     if (c.w > 180 && c.h > 24) {
@@ -295,18 +413,32 @@ function paint(t: Target): void {
 
 function start(): State {
   const host = document.createElement('vaultsnip-redactions');
-  host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;contain:strict;';
+  host.style.cssText = 'all:initial;position:fixed;inset:0;width:auto;height:auto;margin:0;border:0;padding:0;background:transparent;overflow:visible;pointer-events:none;z-index:2147483647;contain:strict;display:block;';
   const shadow = host.attachShadow({ mode: 'closed' });
   document.documentElement.appendChild(host);
+  // A chart shown full screen, or in a dialog, is drawn above everything else on the page, whatever its z-index. As a
+  // popover the blur is drawn there too, on top when it is shown last: so it is shown again whenever one of those opens.
+  host.popover = 'manual';
+  let above = new Set<Element>();
+  const raise = () => { try { if (host.matches(':popover-open')) host.hidePopover(); host.showPopover(); } catch { /* not connected: the page removed it */ } };
+  const keepAbove = () => {
+    const now = new Set([...document.querySelectorAll(':modal,:popover-open,:fullscreen')].filter((e) => e !== host));
+    if ([...now].some((e) => !above.has(e)) || !host.matches(':popover-open')) raise();
+    above = now;
+  };
+  raise();
+  const onTop = (e: Event) => { if (e.target !== host) { raise(); keepAbove(); } };
+  const TOP_EVENTS = ['fullscreenchange', 'toggle'] as const;
+  TOP_EVENTS.forEach((t) => document.addEventListener(t, onTop, true));
   const badge = document.createElement('div');
   badge.style.cssText = 'position:fixed;right:12px;bottom:12px;font:12px/1.4 system-ui,sans-serif;background:#14181e;color:#fff;padding:6px 10px;border-radius:6px;opacity:.92;';
   shadow.appendChild(badge);
   const say = (s: string) => { badge.textContent = `VaultSnip: ${s}`; };
 
-  const targets = new Map<HTMLCanvasElement, Target>();
+  const targets = new Map<Element, Target>();
   /** Canvases on the page that are not big enough to be a chart yet, or not shown. */
-  const waiting = new Set<HTMLCanvasElement>();
-  let stopped = false, started = false, lastTab = 0, lastWalk = 0, tabBusy = false, tabFails = 0;
+  const waiting = new Set<Element>();
+  let stopped = false, started = false, lastTab = 0, lastWalk = 0, tabBusy = false, tabFails = 0, checking = false, nextCheck = 0;
 
   let lastShot = 0, queue: Promise<unknown> = Promise.resolve();
   /** One tab screenshot at a time, never more often than Chrome allows. `before` and `after` run right around it. */
@@ -323,19 +455,19 @@ function start(): State {
     queue = p.catch(() => {});
     return p;
   }
-  const place = (cs: HTMLCanvasElement[]) => new Map(cs.map((c) => [c, onScreen(c)]));
+  const place = (cs: Element[]) => new Map(cs.map((c) => [c, onScreen(c)]));
   const sameBox = (a: Rect, b: Rect) => Math.abs(a.x - b.x) < 1 && Math.abs(a.y - b.y) < 1 && Math.abs(a.w - b.w) < 1 && Math.abs(a.h - b.h) < 1;
 
   /** Reads one batch of canvases: own pixels where possible, otherwise one tab screenshot cropped per canvas. */
-  async function snapshot(cs: HTMLCanvasElement[]): Promise<Shot[]> {
+  async function snapshot(cs: Element[]): Promise<Shot[]> {
     const shots: Shot[] = [];
-    const needTab: HTMLCanvasElement[] = [];
+    const needTab: Element[] = [];
     for (const c of cs) {
       const own = ownPixels(c);
-      const r = c.getBoundingClientRect();
-      target(c).opaque = !own;
-      if (own) shots.push({ c, image: { id: String(shots.length), dataUrl: own.url }, map: { scale: r.width / c.width, offX: 0, offY: 0 }, fromTab: false,
-        size: { w: r.width, h: r.height }, signature: own.sig, part: { x: 0, y: 0, w: r.width, h: r.height } });
+      const r = boxOf(c), t = target(c);
+      t.opaque = !own;
+      if (own && isCanvas(c)) shots.push({ c, rev: t.rev, image: { id: String(shots.length), dataUrl: own.url }, map: { scale: own.at.w / c.width, scaleY: own.at.h / c.height, offX: own.at.x, offY: own.at.y }, fromTab: false,
+        size: { w: r.w, h: r.h }, signature: own.sig, part: { x: 0, y: 0, w: r.w, h: r.h } });
       else needTab.push(c);
     }
     if (needTab.length) shots.push(...(await fromTab(needTab, shots.length, true)));
@@ -343,19 +475,21 @@ function start(): State {
   }
 
   /** `bare`: without our covers, to read what is under them; otherwise the page as it is seen. */
-  async function fromTab(cs: HTMLCanvasElement[], idBase: number, bare: boolean): Promise<Shot[]> {
+  async function fromTab(cs: Element[], idBase: number, bare: boolean): Promise<Shot[]> {
     const out: Shot[] = [];
-    if (document.hidden || !cs.some((c) => onScreen(c))) return out;
+    if (blind() || !cs.some((c) => onScreen(c))) return out;
     // The badge could sit over chart text; hide it for the screenshot so that text is read too.
     // A chart hidden after a change is captured without its cover (for a frame or two), or its new text could not be read.
-    const covers = bare ? cs.map((c) => targets.get(c)).filter((t): t is Target => !!t && t.cover.length > 0).map((t) => t.overlay) : [];
+    const covers = bare ? cs.map((c) => targets.get(c)).filter((t): t is Target => !!t && t.cover.length > 0) : [];
+    const revs = new Map<Element, number>();
     const { shot, was } = await capture(async () => {
       badge.style.visibility = 'hidden';
-      covers.forEach((o) => { o.style.visibility = 'hidden'; });
+      covers.forEach((t) => paint(t, true));
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      cs.forEach((c) => revs.set(c, targets.get(c)?.rev ?? 0));
       return place(cs);
-    }, () => { badge.style.visibility = ''; covers.forEach((o) => { o.style.visibility = ''; }); });
-    if (document.hidden) return out;   // the user went to another tab: the picture may be of that one, and is dropped
+    }, () => { badge.style.visibility = ''; covers.forEach((t) => paint(t)); });
+    if (blind()) return out;   // the user went to another tab: the picture may be of that one, and is dropped
     const ratio = shot.naturalWidth / innerWidth;
     for (const c of cs) {
       const at = was.get(c), now = onScreen(c);
@@ -366,7 +500,7 @@ function start(): State {
       const t = document.createElement('canvas');
       t.width = cut.crop.w; t.height = cut.crop.h;
       t.getContext('2d')!.drawImage(shot, cut.crop.x, cut.crop.y, cut.crop.w, cut.crop.h, 0, 0, cut.crop.w, cut.crop.h);
-      out.push({ c, image: { id: String(idBase + out.length), dataUrl: t.toDataURL('image/png') }, map: cut.map, fromTab: true,
+      out.push({ c, rev: revs.get(c) ?? 0, image: { id: String(idBase + out.length), dataUrl: t.toDataURL('image/png') }, map: cut.map, fromTab: true,
         size: { w: at.rect.w, h: at.rect.h }, signature: null, part: readPart(at.rect, at.clip, at.reach), pixels: t });
     }
     return out;
@@ -379,15 +513,19 @@ function start(): State {
     return new Map(r.results.map((x) => [x.id, x]));
   }
 
-  function target(c: HTMLCanvasElement): Target {
+  function target(c: Element): Target {
     let t = targets.get(c);
     if (!t) {
       const overlay = document.createElement('canvas');
       overlay.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;';
       shadow.insertBefore(overlay, badge);
-      const r = c.getBoundingClientRect();
-      t = { canvas: c, overlay, masks: [], size: { w: r.width, h: r.height }, signature: null, busy: false, cover: [], tries: 0, opaque: false, ref: null, refScale: 1, read: false, at: null };
+      // a frame can scroll or open another page without this page being told, and would show it for a moment: the blur
+      // keeps clicks and scrolling out of it (the page itself still scrolls)
+      if (isFrame(c)) { overlay.style.pointerEvents = 'auto'; overlay.style.cursor = 'not-allowed'; overlay.title = 'This embedded content is frozen while the VaultSnip blur is on. Run the blur again to remove it.'; }
+      const r = boxOf(c);
+      t = { canvas: c, overlay, masks: [], size: { w: r.w, h: r.h }, rev: 0, checked: true, words: [], signature: null, busy: false, cover: [], tries: 0, opaque: false, ref: null, refScale: 1, read: false, at: null };
       targets.set(c, t);
+      takeWords(t);
     }
     return t;
   }
@@ -396,7 +534,7 @@ function start(): State {
   const css = (b: Rect, s: { w: number; h: number }): Rect => ({ x: b.x * s.w, y: b.y * s.h, w: b.w * s.w, h: b.h * s.h });
   const inside = (b: Rect, p: Rect) => { const x = b.x + b.w / 2, y = b.y + b.h / 2; return x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h; };
 
-  async function scan(cs: HTMLCanvasElement[]): Promise<void> {
+  async function scan(cs: Element[]): Promise<void> {
     const todo = cs.filter((c) => !targets.get(c)?.busy);
     todo.forEach((c) => { target(c).busy = true; });
     let again = false;
@@ -405,8 +543,10 @@ function start(): State {
       // a chart that could not be pictured (off screen, or moving) has not been read: hidden until it is
       for (const c of todo) { const t = target(c); if (!t.read && !t.cover.length && !shots.some((s) => s.c === c)) { t.cover = [WHOLE]; paint(t); } }
       if (!shots.length) return;
-      const results = await ocr(shots.map((s) => s.image));
       for (const s of shots) {
+        let results: Awaited<ReturnType<typeof ocr>>;
+        // one at a time, so each chart is blurred as soon as it has been read, and one that fails holds up no other
+        try { results = await ocr([s.image]); } catch (e) { failed([s.c], e); continue; }
         const t = targets.get(s.c);
         if (!t) continue;   // the chart left the page meanwhile
         const img = await loadImage(s.image.dataUrl);
@@ -421,6 +561,8 @@ function start(): State {
         t.signature = s.signature;
         t.read = true;
         t.tries = 0;
+        t.checked = false;
+        if (t.rev !== s.rev) t.cover = [WHOLE];   // it changed after the picture was taken
         if (s.pixels) { remember(t, s); again = true; }
         else {
           // the chart may have been drawn again while this picture of it was being read: that part has not been read
@@ -428,6 +570,7 @@ function start(): State {
           if (box) t.cover = [...t.cover, box];
         }
         paint(t);
+        t.busy = false;
       }
     } finally {
       todo.forEach((c) => { const t = targets.get(c); if (t) t.busy = false; });
@@ -455,34 +598,35 @@ function start(): State {
   /** What the badge says once the first reading is over: charts still hidden are never counted as read. */
   function report(): void {
     if (!started || stopped) return;
-    const all = [...targets.values()].filter((t) => visibleRect(t.canvas)), hidden = all.filter(stillHidden), n = all.reduce((a, t) => a + t.masks.length, 0);
+    const all = [...targets.values()].filter((t) => visibleRect(t.canvas)), hidden = all.filter(stillHidden), n = all.reduce((a, t) => a + t.words.length + t.masks.filter((m) => uncovered([m.box], t.words).length).length, 0);
     const charts = (k: number) => `${k} chart${k === 1 ? '' : 's'}`;
     host.dataset.masks = String(n);
     host.dataset.hidden = String(hidden.length);
     if (hidden.some((t) => t.tries > 0)) return;   // the failure stays on the badge
     host.dataset.state = 'done';
     delete host.dataset.error;
-    if (!all.length) return say('no charts drawn on canvas on this page.');
+    if (!all.length) return say('no charts found. Text outside charts is not blurred: use the toolbar button to mask a snip of the whole tab.');
     say(`blurred ${n} item${n === 1 ? '' : 's'} in ${charts(all.length - hidden.length)}.`
-      + (hidden.length ? ` ${charts(hidden.length)} hidden, in whole or in part, until read: scroll to ${hidden.length === 1 ? 'it' : 'them'}.` : '') + ' Run again to remove.');
+      + (hidden.length ? ` ${charts(hidden.length)} hidden, in whole or in part, until read: scroll to ${hidden.length === 1 ? 'it' : 'them'}.` : '') + ' Text outside charts is not blurred. Run again to remove.');
   }
 
   /**
    * Independent re-check, as the app's verification gate: screenshot the page WITH the overlays, read each
    * chart again, and mask anything flagged that is still readable outside the masks.
    */
-  async function verify(): Promise<number> {
-    const list = [...targets.values()].filter((t) => !t.busy && onScreen(t.canvas));
+  async function verify(which: (t: Target) => boolean = () => true): Promise<number> {
+    const list = [...targets.values()].filter((t) => !t.busy && which(t) && onScreen(t.canvas));
     if (!list.length) return 0;
+    const revs = new Map(list.map((t) => [t, t.signature]));
     const shots = await fromTab(list.map((t) => t.canvas), 0, false);
-    if (!shots.length) return 0;
-    const results = await ocr(shots.map((s) => s.image));
     let added = 0;
     for (const s of shots) {
-      const t = targets.get(s.c);
-      if (!t) continue;
+      const results = await ocr([s.image]), t = targets.get(s.c);
+      // read again meanwhile, or resized: this picture is out of date, and that reading gets a check of its own
+      if (!t || t.busy || revs.get(t) !== t.signature || Math.abs(t.size.w - s.size.w) > 1 || Math.abs(t.size.h - s.size.h) > 1) continue;
+      t.checked = true;
       const found = (results.get(s.image.id)?.boxes ?? []).map((b) => toCss(b, s.map));
-      const missed = uncovered(found, [...t.masks.map((m) => m.box), ...t.cover.map((b) => css(b, s.size))]);
+      const missed = uncovered(found, [...t.masks.map((m) => m.box), ...t.words, ...t.cover.map((b) => css(b, s.size))]);
       if (!missed.length) continue;
       const img = await loadImage(s.image.dataUrl);
       t.masks.push(...missed.map((box) => ({ box, img, map: s.map })));
@@ -493,17 +637,17 @@ function start(): State {
   }
 
   const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  function failed(cs: HTMLCanvasElement[], e: unknown): void {
+  function failed(cs: Element[], e: unknown): void {
     if (stopped) return;
     cs.forEach((c) => { const t = targets.get(c); if (!t) return; t.tries++; if (!t.cover.length) { t.cover = [WHOLE]; paint(t); } });
-    say(`a chart could not be read, so it stays hidden (${why(e)}). Run again to retry.`);
+    say(`a chart could not be read, so it stays hidden (${why(e)}). Run twice to retry.`);
     host.dataset.state = 'error';
     host.dataset.error = why(e);
   }
 
   // The part of a chart that changed may show new text: hide it at once, and show it again only after the chart has been
   // read. If the read fails, it stays hidden and the badge says so (fail closed). `boxes` default to the whole chart.
-  function rescan(cs: HTMLCanvasElement[], boxes: Map<HTMLCanvasElement, Rect[]> = new Map()): void {
+  function rescan(cs: Element[], boxes: Map<Element, Rect[]> = new Map()): void {
     const todo = cs.filter((c) => !targets.get(c)?.busy);
     if (!todo.length) return;
     todo.forEach((c) => {
@@ -511,6 +655,7 @@ function start(): State {
       // the changed parts join into one box; the parts never read stay as they are, so they are not drawn twice
       t.cover = add.reduce((left, b) => [...subtract(left, b), b], t.cover); paint(t);
     });
+    report();
     scan(todo).catch((e) => failed(todo, e));
   }
 
@@ -520,26 +665,57 @@ function start(): State {
     ready.forEach((c) => waiting.delete(c));
     if (ready.length) rescan(ready);
   }
-  const notice = (c: HTMLCanvasElement) => { if (!targets.has(c)) waiting.add(c); };
+  const notice = (c: Element) => { if (!targets.has(c)) waiting.add(c); };
+  /** The page says a chart was replaced: hidden at once, read by the next look. */
+  function changed(t: Target): void {
+    t.rev++;
+    if (!t.read) return;   // not read yet: the count tells the reading under way that it is out of date
+    t.cover = [WHOLE];
+    t.tries = 0;
+    paint(t);
+    report();
+  }
+  /** Takes an SVG's words from the page again: new or moved text is hidden in the same frame, without reading a picture. */
+  function takeWords(t: Target, limit?: number): void {
+    const now = svgWords(t.canvas, limit);
+    if (!now || (now.length === t.words.length && now.every((w, i) => sameBox(w, t.words[i])))) return;
+    t.words = now;
+    paint(t);
+  }
+  const drawingOf = (n: Node): Target | undefined => {
+    let e: Element | null = n instanceof Element ? n : n.parentElement, t: Target | undefined;
+    for (; e; e = e.parentElement) if (e instanceof SVGSVGElement) t = targets.get(e) ?? t;
+    return t;
+  };
   const observer = new MutationObserver((list) => {
-    for (const m of list) m.addedNodes.forEach((n) => {
-      if (n instanceof HTMLCanvasElement) notice(n);
-      else if (n instanceof Element && n !== host) allCanvases(n).forEach(notice);
-    });
+    const drawings = new Set<Target>();
+    for (const m of list) {
+      const t = drawingOf(m.target);
+      if (t) drawings.add(t);
+      m.addedNodes.forEach((n) => {
+        if (!(n instanceof Element) || n === host) return;
+        if (n.matches(KINDS)) notice(n);
+        allCharts(n).forEach(notice);
+      });
+    }
+    drawings.forEach((t) => takeWords(t));
   });
-  /** Every canvas on the page, and every open shadow root watched for more. */
+  // a picture that changed its source, or a frame that opened another page
+  const loaded = (e: Event) => { const t = e.target instanceof Element ? targets.get(e.target) : undefined; if (t) changed(t); };
+  document.addEventListener('load', loaded, true);
+  /** Every chart on the page, and every open shadow root watched for more. */
   function walk(): void {
     lastWalk = Date.now();
-    allCanvases(document, [], (root) => observer.observe(root, { childList: true, subtree: true })).forEach(notice);
+    allCharts(document, [], (root) => observer.observe(root, { childList: true, subtree: true, characterData: true })).forEach(notice);
   }
 
   // Keep overlays on their charts through scrolling, layout changes and redraws.
   const follow = () => {
     if (stopped) return;
     enrol();
-    const resized: HTMLCanvasElement[] = [];
+    const resized: Element[] = [];
     for (const t of targets.values()) {
-      const r = t.canvas.getBoundingClientRect();
+      const b = boxOf(t.canvas), r = { left: b.x, top: b.y, width: b.w, height: b.h, right: b.x + b.w, bottom: b.y + b.h };
       const shown = r.width >= MIN_W && r.height >= MIN_H && t.canvas.isConnected;
       t.overlay.style.display = shown ? '' : 'none';
       t.overlay.style.transform = `translate(${r.left}px,${r.top}px)`;
@@ -549,6 +725,7 @@ function start(): State {
       const at = shown ? onScreen(t.canvas) : null;
       if (!at) t.overlay.style.display = 'none';
       else t.overlay.style.clipPath = `inset(${at.clip.y - r.top}px ${r.right - at.clip.x - at.clip.w}px ${r.bottom - at.clip.y - at.clip.h}px ${at.clip.x - r.left}px)`;
+      if (at && t.canvas instanceof SVGElement) takeWords(t, 400);   // every frame, so the blur keeps up with text that moves; a huge drawing waits for the next look
       if (shown && !t.busy && (Math.abs(r.width - t.size.w) > 1 || Math.abs(r.height - t.size.h) > 1)) { t.size = { w: r.width, h: r.height }; t.masks = []; t.tries = 0; resized.push(t.canvas); }
     }
     if (resized.length) rescan(resized);
@@ -558,7 +735,7 @@ function start(): State {
   /** Whether reading the chart now would show some of what is hidden. */
   function canRead(t: Target): boolean {
     if (!t.opaque) return true;
-    if (document.hidden) return false;
+    if (blind()) return false;
     const at = onScreen(t.canvas), still = !!at && !!t.at && sameBox(at.rect, t.at);
     t.at = at && at.rect;
     const part = at && still ? readPart(at.rect, at.clip, at.reach) : null;
@@ -568,10 +745,16 @@ function start(): State {
   /** Compares the opaque charts on screen with how they looked when they were read. */
   async function watchTab(): Promise<void> {
     const list = [...targets.values()].filter((t) => t.opaque && t.ref && !t.busy && onScreen(t.canvas));
-    if (!list.length || document.hidden) return;
+    if (!list.length || blind()) return;
     const { shot, was } = await capture(() => place(list.map((t) => t.canvas)));
-    if (stopped || document.hidden) return;
-    const k = shot.naturalWidth / innerWidth, b = badge.getBoundingClientRect(), changed = new Map<HTMLCanvasElement, Rect[]>();
+    if (stopped || blind()) return;
+    // everything drawn by us is painted out of both pictures, over neighbouring charts too: what changes under it is hidden
+    // already, and two charts on top of each other would otherwise each take the other's blur for a change, for ever
+    const ours = [...targets.values()].flatMap((t) => {
+      const at = onScreen(t.canvas);
+      return at ? [...t.masks.map((m) => m.box), ...t.words, ...t.cover.map((c) => css(c, { w: at.rect.w, h: at.rect.h }))].map((m) => meet({ ...m, x: m.x + at.rect.x, y: m.y + at.rect.y }, at.clip.x, at.clip.y, at.clip.x + at.clip.w, at.clip.y + at.clip.h)).filter((m) => m.w > 0 && m.h > 0) : [];
+    });
+    const k = shot.naturalWidth / innerWidth, b = badge.getBoundingClientRect(), changed = new Map<Element, Rect[]>();
     for (const t of list) {
       const at = was.get(t.canvas), now = onScreen(t.canvas);
       if (t.busy || !at || !now || !sameBox(at.rect, now.rect) || !sameBox(at.clip, now.clip) || !t.ref) continue;
@@ -579,9 +762,8 @@ function start(): State {
       const { rect, clip } = at, x = Math.round((clip.x - rect.x) * k), y = Math.round((clip.y - rect.y) * k), w = Math.floor(clip.w * k), h = Math.floor(clip.h * k);
       const page = document.createElement('canvas'); page.width = w; page.height = h;
       page.getContext('2d')!.drawImage(shot, -Math.round(clip.x * k), -Math.round(clip.y * k));
-      // our own drawing is painted out of both: what changes under it is hidden already
-      const hide = [...t.masks.map((m) => m.box), ...t.cover.map((c) => css(c, { w: rect.w, h: rect.h })), { x: b.left - rect.x, y: b.top - rect.y, w: b.width, h: b.height }]
-        .map((r) => ({ x: (r.x - 2) * k - x, y: (r.y - 2) * k - y, w: (r.w + 4) * k, h: (r.h + 4) * k }));
+      const hide = [...ours, { x: b.left, y: b.top, w: b.width, h: b.height }]
+        .map((r) => ({ x: (r.x - rect.x - 2) * k - x, y: (r.y - rect.y - 2) * k - y, w: (r.w + 4) * k, h: (r.h + 4) * k }));
       const box = changedBox(thumb(page, 0, 0, w, h, hide), thumb(t.ref, x, y, w, h, hide), TAB_SIG);
       if (box) changed.set(t.canvas, [frac({ x: (x + box.x * w) / k, y: (y + box.y * h) / k, w: (box.w * w) / k, h: (box.h * h) / k }, { w: rect.w, h: rect.h })]);
     }
@@ -589,12 +771,16 @@ function start(): State {
   }
 
   const watch = setInterval(() => {
+    keepAbove();
     if (Date.now() - lastWalk > 2000) walk();   // a shadow root attached later is not announced
-    const boxes = new Map<HTMLCanvasElement, Rect[]>();
+    const focus = document.activeElement;
+    if (focus instanceof HTMLElement && targets.has(focus) && isFrame(focus)) focus.blur();   // no scrolling in it by keyboard either
+    const boxes = new Map<Element, Rect[]>();
     for (const t of targets.values()) {
       if (!t.canvas.isConnected) { t.overlay.remove(); targets.delete(t.canvas); continue; }
+      if (t.canvas instanceof SVGElement) takeWords(t);
       if (t.busy || !visibleRect(t.canvas)) continue;
-      if (t.opaque && t.read && inked(signature(t.canvas))) { boxes.set(t.canvas, [WHOLE]); continue; }   // it can be read directly now
+      if (t.opaque && t.read && isCanvas(t.canvas) && inked(signature(t.canvas)) && pixelBox(t.canvas)) { boxes.set(t.canvas, [WHOLE]); continue; }   // it can be read directly now
       // still hidden (it was off screen, or a read failed): try again while it can be read
       if (t.cover.length) { if (t.tries < 3 && canRead(t)) boxes.set(t.canvas, []); continue; }
       if (!t.read || t.opaque) continue;   // (an opaque chart is compared in watchTab)
@@ -603,6 +789,14 @@ function start(): State {
       if (box) boxes.set(t.canvas, [box]);
     }
     if (boxes.size) rescan([...boxes.keys()], boxes);
+    // a chart read from its own pixels after a change gets the second look the first reading had: a screenshot, blur and all
+    if (started && !checking && !blind() && Date.now() > nextCheck) {
+      const due = (t: Target) => !t.checked && !t.opaque && !t.busy && !t.cover.length;
+      if ([...targets.values()].some((t) => due(t) && onScreen(t.canvas))) {
+        checking = true;
+        verify(due).then(report, () => {}).finally(() => { checking = false; nextCheck = Date.now() + 1500; });
+      }
+    }
     if (started && !tabBusy && Date.now() - lastTab > TAB_WATCH_MS) {
       tabBusy = true;
       lastTab = Date.now();
@@ -643,6 +837,8 @@ function start(): State {
       stopped = true;
       clearInterval(watch);
       observer.disconnect();
+      document.removeEventListener('load', loaded, true);
+      TOP_EVENTS.forEach((t) => document.removeEventListener(t, onTop, true));
       host.remove();
     },
   };

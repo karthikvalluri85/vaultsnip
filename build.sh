@@ -27,12 +27,24 @@ rm -f dist/extension/app/power-bi.html dist/extension/app/tableau.html dist/exte
 if [[ $BUNDLE -eq 0 ]]; then
   rm -rf dist/extension/app/lang dist/extension/app/models
   printf "window.VAULTSNIP_CONFIG = { langPath: '%s', mlModels: '%s' };\n" "$MODEL_URL" "$ML_URL" > dist/extension/app/config.js
+  # this package fetches its models, so its policy names the sites they come from, and no other
+  origins="$(printf '%s\n' "$MODEL_URL" "$ML_URL" | sed -E 's#^(https?://[^/]+).*#\1#' | sort -u | tr '\n' ' ')"
+  sed -i.bak "s#connect-src 'self'#connect-src 'self' ${origins% }#" dist/extension/manifest.json && rm dist/extension/manifest.json.bak
+  echo "NOTE: this extension downloads its models on first use. For the stores, build with --bundle-models."
 else
   # Store reviewers (Edge) refuse packages that contain compressed files, so the bundled model ships uncompressed.
   gunzip dist/extension/app/lang/*.traineddata.gz dist/extension/app/models/pii-bert-small/onnx/model_quantized.onnx.gz \
     dist/extension/app/models/pp-ocrv5-det/inference.onnx.gz dist/extension/app/models/pp-ocrv5-rec-en/inference.onnx.gz
   printf "window.VAULTSNIP_CONFIG = { langPath: 'lang', langGzip: false, mlModels: 'models/', mlGzip: false };\n" > dist/extension/app/config.js
 fi
+
+# the licences of everything inside travel with the package
+cp LICENSE THIRD_PARTY_NOTICES.md dist/extension/
+# Libraries carry a default address on a public CDN for files we ship ourselves. It is never used (every path is set, and the
+# policy above allows no other site), but a package must not name code it could fetch from elsewhere: point it at the package.
+find dist/extension/app/lib dist/extension/app/ml -name '*.js' -exec sed -i.bak -e 's#https://cdn\.jsdelivr\.net/#/not-used/#g' -e 's#`https://huggingface\.co/`#`/not-used/`#g' {} +
+find dist/extension -name '*.bak' -delete
+if grep -rlE 'cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.' dist/extension --include='*.js' --include='*.html'; then echo "A CDN address is left in the extension package (above)"; exit 1; fi
 
 # Chrome refuses to load an extension holding any other file or folder whose name starts with "_"
 if find dist/extension -name "_*" ! -name "_locales" ! -name "_metadata" | grep -q .; then echo "Reserved _ name in the extension package:"; find dist/extension -name "_*"; exit 1; fi

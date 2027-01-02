@@ -11,6 +11,7 @@ import type { MlRequest, MlResponse, Pixels, WordScore } from '../background/ml-
 import type { Region } from '../shared/text-regions';
 
 export { detectorSize, flatMarksOnly, isBar, isShapes, unreadParts, type Box, type Region } from '../shared/text-regions';
+export { wholeWord } from '../shared/whole-word';
 
 export type { Pixels, WordScore };
 export const CONTEXT_TYPE = 'Name in context';

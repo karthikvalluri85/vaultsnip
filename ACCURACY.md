@@ -2,6 +2,27 @@
 
 > **History.** Most of this page measures the earlier chart-rebuilding replica and its AI-key path, both retired in 0.9: the replica is now the original screenshot changed in place, built only on the device, and nothing is sent to any AI service. The masking figures still apply. The in-place replica is measured by `npm run bench:inplace`.
 
+## Where it stands in 0.15.1
+
+Measured on 2 January 2027 with `tools/synth-bench`, on Windows 11. The text of the generated dashboards is drawn a little
+differently there than on the Linux machine used for the tables below, so compare the columns here with each other, not
+with those. To repeat it: `node tools/synth-bench/gen.mjs --count 20 --seed 3`, then `node tools/synth-bench/run.mjs --list`
+(for the second column, `--count 10` with each seed).
+
+| Figure | 20 dashboards, seed 3 | 20 never used before, seeds 41 and 77 |
+|---|---|---|
+| Words exposed by letters | 3 of 1,780 (0.17%, 95% interval 0.06 to 0.49%) | **0 of 1,753** |
+| Words exposed by box | 51 of 1,852 (2.8%) | 40 of 1,807 (2.2%) |
+| Leaked area, by box | 0.54% | 0.45% and 0.37% |
+| Safe words masked anyway | 10.0% of 771 | 7.0% of 372 and 5.7% of 335 |
+| Median time, drop to end of check | 26 s | |
+
+The three: the "%" of a "31.1%", the edge of the "I" of "Inc" (16% of its ink), and an "11.3%" the dashboard itself had cut to
+a one-pixel sliver. Words exposed by box are mostly empty strips above and below hidden letters. One slanted "Dr." stayed
+readable on the unseen set; the name after it was hidden (slanted words are not in the measure by letters).
+
+These are generated dashboards. Real ones differ, and no figure here is a promise: look before you share.
+
 ## Where it stands in 0.13
 
 Measured on 1 November 2026 (0.13.0 and 0.13.1; earlier columns on 31 October) on generated sets where every word's position and kind is known (invented with Faker,

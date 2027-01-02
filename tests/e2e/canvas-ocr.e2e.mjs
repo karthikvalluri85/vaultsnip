@@ -90,11 +90,32 @@ img.onload = () => { drawFar('Globex Corporation'); window.ready = true; };
 img.src = '${otherOrigin}icon.png';
 </script>`;
 
+// Charts that are not a plain canvas: an SVG drawing (with a label outside its box), a stretched canvas with a border, a
+// picture, and a report in a frame from another site, which no script may look into.
+const report = `<!doctype html><meta charset="utf-8"><body style="margin:0;background:#fff;font:24px Arial;color:#111"><div style="padding:12px 20px">Region</div><div style="padding:12px 20px">Soylent Industries</div><div style="height:600px"></div><div style="padding:12px 20px">Tyrell Partners</div>`;
+const mixedPage = (otherOrigin) => `<!doctype html><meta charset="utf-8"><title>Mixed dashboard</title>
+<style>body{margin:0;background:#f4f5f7}svg,img,iframe,canvas{display:block;margin:14px 20px;background:#fff}</style>
+<div id="full" style="background:#fff"><svg id="svg" width="640" height="120" style="overflow:visible" font-family="Arial" font-size="24" fill="#111"><text x="20" y="40">Region</text><text id="who" x="20" y="90">Kestrelmoor Holdings</text><text x="660" y="40">Umbrella Ltd</text></svg></div>
+<canvas id="wide" width="640" height="300" style="width:640px;height:150px;border:10px solid #ccc;padding:6px"></canvas>
+<img id="pic" width="640" height="120"><iframe id="frame" src="${otherOrigin}report" width="640" height="150" style="border:0"></iframe>
+<div style="background:#16202e;margin:14px 20px;width:640px"><canvas id="clear" width="640" height="70" style="background:none;margin:0"></canvas></div>
+<dialog id="dlg" style="top:10px;margin:0 20px;padding:0;border:0"></dialog>
+<script>
+const text = (c, lines, k = 1) => { const x = c.getContext('2d'); x.setTransform(1, 0, 0, 1, 0, 0); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.scale(1, k); x.fillStyle = '#111'; x.font = '24px Arial'; lines.forEach((l, i) => x.fillText(l, 20, 34 + i * 40)); };
+window.drawWide = (...l) => text(document.getElementById('wide'), l, 2);
+drawWide('Region', 'Initech Systems');
+const clear = document.getElementById('clear').getContext('2d'); clear.fillStyle = '#eef2f7'; clear.font = '24px Arial'; clear.fillText('Region', 20, 44); clear.fillText('Cyberdyne Research', 260, 62);
+const c = document.createElement('canvas'); c.width = 640; c.height = 120; text(c, ['Region', 'Globex Corporation']);
+document.getElementById('pic').src = c.toDataURL();
+window.openDialog = () => { const d = document.getElementById('dlg'); d.append(document.getElementById('svg')); d.showModal(); };
+document.getElementById('frame').onload = () => { window.ready = true; };
+</script>`;
+
 const serve = (handler) => new Promise((r) => { const s = createServer(handler); s.listen(0, '127.0.0.1', () => r(s)); });
 const icon = await readFile(join(root, 'web/icons/icon32.png'));
-const other = await serve((req, res) => { res.writeHead(200, { 'content-type': 'image/png' }); res.end(icon); });
+const other = await serve((req, res) => { if (req.url === '/report') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(report); } res.writeHead(200, { 'content-type': 'image/png' }); res.end(icon); });
 const otherOrigin = `http://127.0.0.1:${other.address().port}/`;
-const main = await serve((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(req.url === '/live' ? livePage(otherOrigin) : page(otherOrigin)); });
+const main = await serve((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(req.url === '/live' ? livePage(otherOrigin) : req.url === '/mixed' ? mixedPage(otherOrigin.replace('127.0.0.1', 'localhost')) : page(otherOrigin)); });
 const base = `http://127.0.0.1:${main.address().port}/`;
 
 let failures = 0;
@@ -126,7 +147,7 @@ const context = await chromium.launchPersistentContext(profile, {
 });
 const offOrigin = [];
 const requests = [];
-const local = (u) => u.startsWith('http://127.0.0.1:') || /^(chrome-extension|data|blob):/.test(u);
+const local = (u) => /^http:\/\/(127\.0\.0\.1|localhost):/.test(u) || /^(chrome-extension|data|blob):/.test(u);
 await context.route('**/*', (route) => { const u = route.request().url(); if (local(u)) return route.continue(); offOrigin.push(u); return route.abort(); });
 context.on('request', (r) => requests.push(r.url()));
 
@@ -229,6 +250,62 @@ try {
   await live.waitForTimeout(300);
   check(has(await see(), 'Umbrella'), 'the test can read that name once the blur is removed');
   await live.close();
+
+  console.log('SVG charts, stretched canvases, pictures and embedded reports');
+  const mixed = await context.newPage();
+  mixed.on('pageerror', (e) => pageErrors.push(e.message));
+  await mixed.goto(base + 'mixed');
+  await mixed.waitForFunction(() => window.ready);
+  const look = async (name) => readable(await mixed.screenshot(process.env.VS_SHOTS ? { path: join(process.env.VS_SHOTS, `mixed-${name}.png`) } : {}));
+  const NAMES = ['Kestrelmoor', 'Umbrella', 'Initech', 'Globex', 'Soylent', 'Cyberdyne'];
+  const settled = () => mixed.waitForFunction(() => { const d = document.querySelector('vaultsnip-redactions')?.dataset; return d?.state && d.hidden === '0'; }, null, { timeout: 60_000, polling: 200 }).then(() => true, () => false);
+  const plain = await look('before');
+  // (light text on a dark strip is lost in a reading of the whole page: that chart is read by itself)
+  const strip = async () => readable(await mixed.locator('#clear').screenshot());
+  const unseen = NAMES.filter((n) => !has(plain, n)), alone = await strip();
+  check(unseen.every((n) => has(alone, n)), `the test can read every name first (missing: ${unseen.filter((n) => !has(alone, n)).join(', ') || 'none'})`);
+  await trigger(base + 'mixed');
+  check(await settled(), 'every chart is read');
+  const masked = await look('after');
+  for (const [n, what] of [['Kestrelmoor', 'an SVG chart'], ['Umbrella', 'a label outside an SVG\'s box'], ['Initech', 'a stretched canvas with a border'], ['Globex', 'a picture'], ['Soylent', 'a report in a frame from another site'], ['Cyberdyne', 'a see-through canvas on a dark page']]) check(!has(masked, n), `${what}: "${n}" is no longer readable`);
+  check(!has(await strip(), 'Cyberdyne'), 'nor when that chart is read by itself');
+  check((masked.match(/Region/gi) ?? []).length === 5, `the safe label stays readable in all five (${(masked.match(/Region/gi) ?? []).length})`);
+  // no faint letters through the blur either: what is left of light text on the dark page under its box
+  const faint = await mixed.evaluate(() => { const r = document.getElementById('clear').getBoundingClientRect(); return { x: r.left + 262, y: r.top + 46, width: 190, height: 14 }; });
+  const edges = async (png) => mixed.evaluate(async (b64) => { const im = new Image(); im.src = 'data:image/png;base64,' + b64; await im.decode(); const c = document.createElement('canvas'); c.width = im.width; c.height = im.height; const x = c.getContext('2d'); x.drawImage(im, 0, 0); const d = x.getImageData(0, 0, c.width, c.height).data; let m = 0; for (let y = 0; y < c.height; y++) for (let i = 1; i < c.width; i++) { const k = (y * c.width + i) * 4; m = Math.max(m, Math.abs(d[k] - d[k - 4])); } return m; }, png.toString('base64'));
+  const sharp = await edges(await mixed.screenshot({ clip: faint }));
+  check(sharp < 60, `no letters show through the blur on a see-through canvas (sharpest edge ${sharp} of 255)`);
+  // new text in an SVG is announced by the page, so it is hidden before it can be seen
+  await mixed.evaluate(() => { document.getElementById('who').textContent = 'Wonka Industries'; });
+  await mixed.waitForTimeout(60);
+  check(!has(await look('svg-changed'), 'Wonka'), 'new text in an SVG chart is hidden at once');
+  await mixed.evaluate(() => window.drawWide('Region', '', 'Hooli Partners'));
+  await mixed.waitForTimeout(1200);
+  await settled(); await mixed.waitForTimeout(3500); await settled();
+  const later = await look('changed');
+  check(!has(later, 'Wonka') && !has(later, 'Hooli') && (later.match(/Region/gi) ?? []).length === 5, 'and, like a stretched canvas drawn again, then read and masked');
+  // the frame cannot be scrolled to something not read yet
+  await mixed.mouse.move(300, 560);
+  await mixed.mouse.wheel(0, 600);
+  await mixed.waitForTimeout(300);
+  await mixed.evaluate(() => scrollTo(0, 0));
+  check(!has(await look('frame-scroll'), 'Tyrell'), 'a frame does not scroll under the blur');
+  await mixed.evaluate(() => window.openDialog());
+  await mixed.waitForTimeout(700);
+  const dialog = await look('dialog');
+  check(!has(dialog, 'Wonka') && !has(dialog, 'Umbrella'), 'a chart moved into a dialog above the page stays covered');
+  await settled(); await mixed.waitForTimeout(1500); await settled();
+  check(!has(await look('dialog-read'), 'Wonka'), 'and is masked there');
+  await mixed.evaluate(() => { document.getElementById('dlg').close(); document.getElementById('full').append(document.getElementById('svg')); });
+  await mixed.mouse.click(900, 700);
+  await mixed.evaluate(() => document.getElementById('full').requestFullscreen());
+  await mixed.waitForTimeout(700);
+  check(!has(await look('fullscreen'), 'Wonka') && await mixed.evaluate(() => !!document.fullscreenElement), 'a chart shown full screen stays covered');
+  await mixed.evaluate(() => document.exitFullscreen());
+  await trigger(base + 'mixed');
+  await mixed.waitForTimeout(400);
+  check(has(await look('removed'), 'Wonka'), 'the test can read that name once the blur is removed');
+  await mixed.close();
   check(pageErrors.length === 0, `no page errors${pageErrors.length ? ': ' + pageErrors.join(' | ') : ''}`);
 
   console.log('Toolbar snip (existing behaviour, same service worker)');

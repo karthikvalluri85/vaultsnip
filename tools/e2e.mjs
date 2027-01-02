@@ -366,6 +366,7 @@ try {
     // full width; the footer strip that says numbers are made up sits below the picture
     return { same: img.width === S.img.width && img.height > S.img.height && img.height < S.img.height * 1.1, foot: at(4, img.height - 4), mask: at(m.x + m.w / 2, m.y + m.h / 2), tag: at(img.width - 12, img.height - 12) };
   }, png);
+  check(await page.evaluate(() => { const S = window.__DSC, w = S.words.find(w => w.text === 'Period:'); return !!w && !S.masks.some(m => m.on && m.x < w.x + w.w && m.x + m.w > w.x && m.y < w.y + w.h && m.y + m.h > w.y); }), 'a label read well is not covered by a mask for the blank paper beside it ("Period:")');
   check(dlM.suggestedFilename() === 'sample-masked.png' && px.same && px.foot.every(c => c < 60), `the masked PNG is full size, with the made-up-numbers note below it (${dlM.suggestedFilename()})`);
   check(px.mask.join() === '120,124,130', 'masks in the PNG are solid grey');
   check(px.tag.every(c => c < 110), 'the PNG carries a small "masked with VaultSnip" tag unless unticked');
@@ -485,6 +486,9 @@ try {
     // and a two-page PDF
     const aux = await browser.newPage();
     const pngOf = async (draw) => Buffer.from((await aux.evaluate(draw)).split(',')[1], 'base64');
+    // names made of safe words in a column of customers: always a question for the user, so this one cannot pass by itself
+    const held = await pngOf(() => { const c = document.createElement('canvas'); c.width = 900; c.height = 360; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 900, 360); x.fillStyle = '#222';
+      [['Customer', 'Status'], ['Target', 'Active'], ['Chase', 'Closed'], ['Delta', 'Active'], ['Best Buy', 'Active']].forEach((r, i) => { x.font = (i ? '' : 'bold ') + '18px Arial'; r.forEach((t, k) => x.fillText(t, 60 + k * 260, 60 + i * 50)); }); return c.toDataURL('image/png'); });
     const blank = await pngOf(() => { const c = document.createElement('canvas'); c.width = 600; c.height = 360; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 600, 360); x.fillStyle = '#d0d4da'; x.fillRect(60, 120, 480, 4); return c.toDataURL('image/png'); });
     await aux.setContent(`<style>@page{size:600px 400px;margin:0}body{margin:0;font:28px sans-serif}div{height:400px;padding:40px;box-sizing:border-box;break-after:page}</style><div>Quarterly sales overview</div><div>Halvorsen Freight 48,213</div>`);
     const pdf = await aux.pdf({ width: '600px', height: '400px', printBackground: true });
@@ -500,10 +504,13 @@ try {
     check(pdfRead.w > 0 && !/Quarterly/.test(pdfRead.words), 'the page asked for is the one read (page 2, not page 1)');
 
     await page.goto(base);
+    page.once('dialog', d => d.dismiss());
+    await page.setInputFiles('#file', { name: 'two-pages.pdf', mimeType: 'application/pdf', buffer: pdf });
+    check(await page.waitForFunction(() => !document.getElementById('s-drop').hidden && document.getElementById('s-review').hidden && !window.__DSC.img, null, { timeout: 15000 }).then(() => page.waitForTimeout(600)).then(() => page.evaluate(() => !window.__DSC.img && !document.getElementById('s-drop').hidden), () => false), 'cancelling the page question of a PDF opens nothing');
     await page.click('#btn-batch');
     await page.setInputFiles('#batch-file', [
       { name: 'blank.png', mimeType: 'image/png', buffer: blank },
-      { name: 'kestrelmoor.png', mimeType: 'image/png', buffer: await readFile(join(web, 'samples', 'kestrelmoor.png')) },
+      { name: 'kestrelmoor.png', mimeType: 'image/png', buffer: held },
       { name: 'two-pages.pdf', mimeType: 'application/pdf', buffer: pdf },
       { name: '<img src=x>.png', mimeType: 'image/png', buffer: blank },
     ]);
@@ -527,14 +534,47 @@ try {
       off += 46 + nl;
     }
     check(eocd > 0 && n === names.length && crcOk && names.every(x => x.endsWith('.png')), `the batch ZIP is well formed (${n} entries, checksums match), made in the browser`);
-    check(names.includes('blank-masked.png') && names.includes('blank-masked-receipt.png'), 'an image that passed is in the ZIP with its receipt');
-    check(!names.some(x => /kestrelmoor/.test(x)), 'an image held back by the check is not in the ZIP');
-    const pdfEntries = names.filter(x => /^two-pages-p\d-masked\.png$/.test(x)).length + st.held.filter(t => /two-pages-p\d/.test(t)).length;
+    check(names.includes('screenshot-1-masked.png') && names.includes('screenshot-1-masked-receipt.png') && /screenshot-1/.test(st.queue), 'an image that passed is in the ZIP with its receipt, and the list says under which name');
+    check(!names.some(x => /blank|kestrelmoor|two|img/.test(x)), 'no file in the ZIP carries the name of the file it was made from');
+    check(!names.some(x => /^screenshot-2-/.test(x)), 'an image held back by the check is not in the ZIP');
+    const pdfEntries = names.filter(x => /^screenshot-[34]-masked\.png$/.test(x)).length + st.held.filter(t => /two-pages-p\d/.test(t)).length;
     check(pdfEntries === 2, `both PDF pages are accounted for, in the ZIP or held back (${pdfEntries})`);
     // the receipt made in batch mode says no person looked it over
     const batchNote = await page.evaluate(async () => { window.__DSC.batch = true; try { return (await window.__DSC.test.receiptFacts()).rows.find(r => r[0] === 'Reviewed')[1]; } finally { window.__DSC.batch = false; } });
     check(/batch mode/.test(batchNote) && /no person/.test(batchNote), 'a batch receipt says no person looked the image over');
     await page.keyboard.press('Escape');
+  }
+
+  console.log('Saved policies, file names, leaving the page');
+  {
+    await page.goto(base);
+    await page.evaluate(() => localStorage.setItem('vaultsnip-profiles-v1', JSON.stringify({ Q3: { clientNames: 'Retail', allowWords: '' } })));
+    await page.goto(base);
+    const shot = await page.evaluate(() => { const c = document.createElement('canvas'); c.width = 900; c.height = 300; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 900, 300); x.fillStyle = '#222'; x.font = '22px Arial'; x.fillText('Revenue by Retail Region', 60, 80); return c.toDataURL('image/png').split(',')[1]; });
+    const done = () => page.waitForFunction(() => ['pass', 'review', 'blocked'].includes(window.__DSC.gate), null, { timeout: 120000 });
+    const hides = () => page.evaluate(() => window.__DSC.masks.some(m => m.on && /retail/i.test(m.text || '')));
+    const acme = { name: 'acme-corp-jane-doe-salaries.png', mimeType: 'image/png', buffer: Buffer.from(shot, 'base64') };
+    await page.setInputFiles('#file', acme); await done();
+    const was = await hides();
+    await page.evaluate(() => { const s = document.getElementById('profile-select'); s.value = 'Q3'; s.dispatchEvent(new Event('change')); });
+    const gate = await page.evaluate(() => window.__DSC.gate);
+    check(!was && gate === 'policy', `picking a saved policy asks for it to be applied; the strip does not stay green (${gate})`);
+    await page.evaluate(() => document.getElementById('btn-reapply').onclick());
+    check(await hides(), 'applied, it hides the name it holds');
+    const saved = await page.evaluate(async () => (await window.__DSC.test.receiptFacts()).file);
+    check(saved === 'screenshot-masked.png', `neither the saved file nor the receipt carries the original file name (${saved})`);
+    await page.setInputFiles('#file', acme);
+    await page.waitForFunction(() => window.__DSC.gate === 'pending' || window.__DSC.gate === 'quick'); await done();
+    check(await hides() && await page.evaluate(() => document.getElementById('profile-select').value === 'Q3' && document.getElementById('client-names').value === 'Retail'), 'the next picture keeps the policy that is picked');
+    await page.fill('#client-names', 'Revenue');
+    check(await page.evaluate(() => document.getElementById('profile-select').value === ''), 'typing other names lets go of the picked policy');
+    await page.evaluate(() => { const S = window.__DSC; S.policyUsed = document.getElementById('client-names').value + '\n' + document.getElementById('extra-allow').value; S.flags = []; S.unread.state = 'error'; S.test.updateGate(); });
+    check(await page.evaluate(() => window.__DSC.gate !== 'pass' && /could not run/.test(document.querySelector('#strip b').textContent)), 'when an on-device check could not run, the strip is not green and says so');
+    const asks = await page.evaluate(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; });
+    await page.evaluate(() => { window.__DSC.img = null; });
+    const quiet = await page.evaluate(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return !e.defaultPrevented; });
+    check(asks && quiet, 'leaving the page asks first while a picture is open, and only then');
+    await page.evaluate(() => localStorage.removeItem('vaultsnip-profiles-v1'));
   }
 
   console.log('Visual fingerprint warning');

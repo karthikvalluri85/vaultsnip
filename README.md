@@ -40,12 +40,13 @@ part of the screen you want, and once the check passes the masked image is on yo
 shading) stay the real ones, and the review screen says so. Once the picture is read, VaultSnip offers to **blur every
 chart shape** in one click, or drag over one with **Blur a chart**.
 
-**How safe it is, measured:** on 20 generated dashboards with known sensitive words (seed 3, reproducible with
-`npm run bench`), **0.25% of the area of sensitive text was still readable** after masking and the check, and
-**5 of 1,780 upright sensitive words had more than 15% of their letters uncovered** (2 numbers in part, a one-letter
-initial, a sliver of a product name and one organisation the reader never saw). That is why the review screen asks you
-to look before you share. Details and how to reproduce it: [ACCURACY.md](ACCURACY.md#where-it-stands-in-013). To
-measure on your own screenshots, privately: `npm run bench:real:label`.
+**How safe it is, measured:** on 20 generated dashboards with known sensitive words (seed 3; the
+commands are in the details), **3 of 1,780 upright sensitive words had more than 15% of their letters
+uncovered**: a "%" sign, the edge of an "I", and a number the dashboard itself had cut to a sliver. On 20 more that the
+app had never been tried on (seeds 41 and 77) it was **0 of 1,753**. By area, 0.54% of the boxes around sensitive text
+was uncovered, mostly empty strips above and below the letters. These are generated pictures, not yours: the review
+screen asks you to look before you share. Details: [ACCURACY.md](ACCURACY.md#where-it-stands-in-0151). To measure on
+your own screenshots, privately: `npm run bench:real:label`.
 
 ```
 paste → quick local OCR → mask everything except an allowlist → first masked image on screen (seconds)
@@ -58,9 +59,9 @@ paste → quick local OCR → mask everything except an allowlist → first mask
 
 <img src=".github/media/vaultsnip-demo.gif" alt="VaultSnip walkthrough on the fictional sample dashboard: paste a screenshot, the first masks in seconds, the background checks finishing, copying the masked image, blurring every chart shape in one click, and the replica with made-up values drawn in place" width="900">
 
-*VaultSnip 0.14.0 on the bundled fictional sample: the first masks within seconds, the full check about half a minute later on a 2-core laptop (the recording skips the waits).*
+*VaultSnip 0.15.1 on the bundled fictional sample: the first masks within seconds, the full check about half a minute later (the recording skips the waits).*
 
-**Video walkthrough:** [VaultSnip on YouTube](https://www.youtube.com/watch?v=Vp-vUWQXGiw).
+**Video walkthrough:** [VaultSnip on YouTube](https://www.youtube.com/watch?v=Vp-vUWQXGiw) (an earlier version; the picture above is the current one).
 
 ## Features
 
@@ -75,7 +76,7 @@ For BI teams and consultants there is more under the hood than the three steps: 
 | Local OCR (Tesseract.js, WASM) | ✅ normal, inverted, high-contrast and block passes; implausible "words" from chart shapes are ignored; very large screenshots are read at up to 9 megapixels, and the review says when one was shrunk |
 | Language | English dashboards. Text in other languages is read as English, so its words are masked as unknown: more is hidden than needed, never less |
 | Mask by default, allowlist to keep | ✅ client names, IDs, emails and unlisted text are masked; numbers are replaced with invented values of the same size (or masked, if you prefer) |
-| Blur text in charts on any page (extension) | ✅ right-click → "Blur text in charts on this page" or Alt+Shift+B: charts drawn on canvas (Power BI, Tableau, ECharts…) are read on your device and sensitive text is blurred in place; run again to remove |
+| Blur text in charts on any page (extension) | ✅ right-click → "Blur text in charts on this page" or Alt+Shift+B: charts on canvas or in SVG, pictures and embedded reports (Power BI, Tableau, ECharts…) are read on your device and sensitive text is blurred in place; embedded reports take no clicks meanwhile; text outside charts is not blurred; run again to remove |
 | On-device name check (AI) | ✅ a 19 MB PII model in a Web Worker masks safe words used as names ("May Chen", "Delta Airlines"); only adds masks; can be switched off |
 | Unread-text check (AI) | ✅ two small PP-OCRv5 models (5 MB and 7 MB) find every patch of text and read it again line by line, and mask any the reader missed or could not vouch for; only adds masks; can be switched off |
 | Independent re-scan gate (Nothing found / Review / Blocked) | ✅ six independent re-reads of the masked image, plus one-click **Hide everything uncertain**; each finding shows a close-up of the image as it would be shared, likely leaks first and probable chart marks last, and M / K step through them from the keyboard; digits read from chart shapes where no text was found are set aside (counted, and shown on request) |

@@ -35,7 +35,17 @@ chrome.commands.onCommand.addListener((command, tab) => {
 
 /** Injects the canvas redactor. Running it again on the same page removes the redactions. */
 export async function redactCanvases(tabId: number): Promise<void> {
-  await chrome.scripting.executeScript({ target: { tabId }, files: ['canvas-ocr.js'] });
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['canvas-ocr.js'] });
+    await chrome.action.setBadgeText({ tabId, text: '' });
+    await chrome.action.setTitle({ tabId, title: '' });
+  } catch (e) {
+    // browser pages, the extension stores and the PDF viewer let no extension in: say so, or the page looks protected
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: '#b42318' });
+    await chrome.action.setBadgeText({ tabId, text: '!' });
+    await chrome.action.setTitle({ tabId, title: 'VaultSnip cannot blur charts on this page: nothing is hidden. Click to snip the tab instead.' });
+    console.warn('VaultSnip: this page cannot be blurred.', e);
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg: ToBackground, sender, send) => {

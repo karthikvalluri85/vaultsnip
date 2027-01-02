@@ -32,14 +32,21 @@ const PLAIN = pageHtml('<h2 style="position:absolute;left:30px;top:10px">Sales P
 
 const DECIMALS = pageHtml(tableHtml([['Region', 'Q1', 'Q2', 'Total'], ['North', '12.4', '15.1', '27.5']], 40, 80));
 
+const INITIALS = pageHtml(tableHtml([['Owner', 'Plan', 'Status'], ['Florence Wiegand V', 'Plan B', 'Active'], ['Aaron J. Wintheiser', 'Plan B', 'Active'], ['Delmar Kuhic Jr.', 'Plan B', 'Closed']], 40, 80));
+
 const NAMED = pageHtml(tableHtml([['Campaign', 'Sales'], ['bf_koelpin_50', '$1,204'], ['@bradford22', '$1,388'], ['/customers/trantow/case?ref=7', '$1,410'], ['webinar_reichel_29', '$1,522']], 40, 80));
+
+// One line of text four ways; the reader is then made to read its name in pieces, as it does on a busy background
+const LINE = (top, id, style, more = '') => `<div style="position:absolute;left:0;top:${top}px;width:700px;height:60px;${style}"><span id="${id}" style="position:absolute;left:40px;top:20px;${more}">closed by Aaron Wintheiser</span></div>`;
+const PIECES = pageHtml(LINE(20, 'gradient', 'background:linear-gradient(135deg,#1f3b73,#2b5aa5);color:#fff') + LINE(100, 'faint', 'background:#eee;color:#b4b4b4') + LINE(180, 'ruled', 'background:#fff', 'text-decoration:underline')
+  + LINE(260, 'bar', 'background:#fff') + '<div id="block" style="position:absolute;top:270px;height:40px;width:200px;background:#2f6fdb"></div><script>const r = document.getElementById("bar").getBoundingClientRect(); document.getElementById("block").style.left = Math.ceil(r.right) + 2 + "px"</script>');
 
 let failures = 0;
 const check = (cond, msg) => { console.log(`  ${cond ? '✓' : '✗'} ${msg}`); if (!cond) failures++; };
 const browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {});
 const shoot = async html => { const p = await browser.newPage({ viewport: { width: 1200, height: 640 } }); await p.setContent(html); const b = await p.screenshot(); await p.close(); return b; };
 const keep = async (name, buf) => { if (process.env.OUT) await writeFile(join(process.env.OUT, name), buf); return buf; };
-const risky = await keep('risky.png', await shoot(RISKY)), plain = await keep('plain.png', await shoot(PLAIN)), decimals = await keep('decimals.png', await shoot(DECIMALS)), named = await keep('named.png', await shoot(NAMED));
+const risky = await keep('risky.png', await shoot(RISKY)), plain = await keep('plain.png', await shoot(PLAIN)), decimals = await keep('decimals.png', await shoot(DECIMALS)), named = await keep('named.png', await shoot(NAMED)), initials = await keep('initials.png', await shoot(INITIALS));
 const file = (buffer, name) => ({ name, mimeType: 'image/png', buffer });
 const pageErrors = [], offsite = [];
 async function open(init) {
@@ -173,6 +180,43 @@ try {
     try { return [...S.test.maskedCanvas(1).getContext('2d').getImageData(Math.round(m.x + m.w / 2), Math.round(m.y + m.h / 2), 1, 1).data].slice(0, 3).join(); } finally { S.masks.pop(); }
   });
   check(overCover === '120,124,130', `a hidden name under a whole-column cover still shows as a grey box (${overCover})`);
+
+  console.log('A name read in pieces');
+  const shot = await browser.newPage({ viewport: { width: 1200, height: 640 } });
+  await shot.setContent(PIECES);
+  const where = await shot.evaluate(() => Object.fromEntries(['gradient', 'faint', 'ruled', 'bar'].map(id => {
+    const t = document.getElementById(id).firstChild, box = (a, b) => { const r = document.createRange(); r.setStart(t, a); r.setEnd(t, b); const q = r.getBoundingClientRect(); return { x: q.x, y: q.y + 3, w: q.width, h: q.height - 6 }; };
+    return [id, { by: box(7, 9), name: box(10, 15), A: box(10, 11), mid: box(12, 14), n: box(14, 15), last: box(16, 26), tail: box(18, 24) }];
+  })));
+  const pieces = await keep('pieces.png', await shot.screenshot()); await shot.close();
+  await page.locator('#file').setInputFiles(file(pieces, 'pieces.png'));
+  await page.waitForFunction(() => window.__DSC.gate === 'quick', null, { timeout: 120000, polling: 30 });
+  await settled(page);
+  for (const [id, b] of Object.entries(where)) {
+    const got = await page.evaluate(b => {
+      const T = window.__DSC.test, word = (text, q) => ({ text, conf: 95, ...q }), span = (x0, w0, ms) => { const m = ms.find(m => m.x < x0 + w0 && m.x + m.w > x0); return m && [m.x, m.x + m.w]; };
+      const ms = T.buildMasks([word('by', b.by), word('A', b.A), word('ro', b.mid), word('n', b.n), word('inthei', b.tail)]);
+      return { name: span(b.mid.x, b.mid.w, ms), last: span(b.tail.x, b.tail.w, ms) };
+    }, b);
+    const covers = (s, q) => s && s[0] <= q.x + 1.5 && s[1] >= q.x + q.w - 1.5;
+    check(covers(got.name, b.name) && covers(got.last, b.last), `${id}: the mask covers the whole name, not only the piece that looked like one`);
+    check(got.name && got.name[0] > b.by.x + b.by.w - 1 && got.last[1] < b.last.x + b.last.w + 8, `${id}: and stops at the space before it${id === 'bar' ? ' and at the bar' : ''}`);
+  }
+  const parts = await page.evaluate(() => {
+    const T = window.__DSC.test, word = (text, x, y, w, h) => ({ text, conf: 40, x, y, w, h });
+    return T.buildMasks([word('+27', 600, 560, 52, 17), word('.8%', 674, 560, 13, 8)]).filter(m => m.y > 540).map(m => [Math.round(m.x), Math.round(m.x + m.w), m.text]);
+  });
+  check(parts.length === 1 && parts[0][0] <= 600 && parts[0][1] >= 687, `a number read in two pieces is hidden in one (${JSON.stringify(parts)})`);
+
+  console.log('Initials and endings of names');
+  await page.locator('#file').setInputFiles(file(initials, 'initials.png'));
+  await page.waitForFunction(() => window.__DSC.gate === 'quick', null, { timeout: 120000, polling: 30 });
+  await settled(page);
+  const bits = await page.evaluate(() => {
+    const S = window.__DSC, hid = w => S.masks.some(m => m.on && m.x <= w.x + 1 && m.x + m.w >= w.x + w.w - 1 && m.y <= w.y + w.h / 2 && m.y + m.h >= w.y + w.h / 2);
+    return S.words.filter(w => /^(V|J\.?|Jr\.?|B)$/.test(w.text)).map(w => [w.text, hid(w)]);
+  });
+  check(bits.filter(b => /^[VJ]/.test(b[0])).length >= 2 && bits.every(b => b[1] === /^[VJ]/.test(b[0])), `"V", "J." and "Jr." go with the name, the B of "Plan B" stays (${JSON.stringify(bits)})`);
 
   console.log('Batch mode');
   const run = async hide => page.evaluate(async h => { document.getElementById('batch-hide').checked = h; await window.__DSC.test.runBatch(); return { text: document.getElementById('batch-status').textContent, held: document.querySelectorAll('#batch-held button').length }; }, hide);
