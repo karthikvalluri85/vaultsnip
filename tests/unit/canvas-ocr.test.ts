@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { changedBox, cropForCanvas, pixelDelta, SIG, toCss, uncovered, unionBox } from '../../src/content/canvas-ocr';
+import { changedBox, cropForCanvas, pixelDelta, readPart, SIG, subtract, toCss, uncovered, unionBox, worthReading } from '../../src/content/canvas-ocr';
 import { maskBoxes, mergePasses, overlap, parseTsv } from '../../src/background/ocr-words';
 import { ALLOW_WORDS } from '../../src/shared/allowlist';
 
@@ -113,5 +113,34 @@ describe('redraw detection', () => {
     const u = unionBox({ x: 0.1, y: 0.1, w: 0.1, h: 0.1 }, { x: 0.5, y: 0.5, w: 0.2, h: 0.2 })!;
     [u.x, u.y, u.w, u.h].forEach((v, i) => expect(v).toBeCloseTo([0.1, 0.1, 0.6, 0.6][i]));
     expect(unionBox(null, { x: 0, y: 0, w: 1, h: 1 })).toEqual({ x: 0, y: 0, w: 1, h: 1 });
+  });
+});
+
+describe('parts of a chart still to be read', () => {
+  const whole = { x: 0, y: 0, w: 100, h: 100 };
+  const area = (bs: { w: number; h: number }[]) => bs.reduce((a, b) => a + b.w * b.h, 0);
+
+  it('takes out what was read and keeps the rest', () => {
+    expect(subtract([whole], whole)).toEqual([]);
+    expect(subtract([whole], { x: 0, y: 0, w: 100, h: 60 })).toEqual([{ x: 0, y: 60, w: 100, h: 40 }]);
+    expect(area(subtract([whole], { x: 20, y: 30, w: 40, h: 10 }))).toBe(100 * 100 - 400);
+    expect(subtract([whole], { x: 200, y: 0, w: 10, h: 10 })).toEqual([whole]);
+    expect(subtract([whole], { x: 0, y: 0, w: 100, h: 99.9 }, 0.5)).toEqual([]);
+  });
+
+  it('vouches for the visible part, less a margin where the view cuts the chart', () => {
+    const rect = { x: 0, y: 500, w: 600, h: 400 };
+    expect(readPart(rect, rect)).toEqual({ x: 0, y: 0, w: 600, h: 400 });
+    expect(readPart(rect, { x: 0, y: 500, w: 600, h: 200 })).toEqual({ x: 0, y: 0, w: 600, h: 168 });
+    expect(readPart(rect, { x: 0, y: 500, w: 600, h: 20 })).toBeNull();
+    // nothing more can be scrolled into view: no margin
+    expect(readPart(rect, { x: 0, y: 500, w: 600, h: 200 }, { x: 0, y: 500, w: 600, h: 200 })).toEqual({ x: 0, y: 0, w: 600, h: 200 });
+  });
+
+  it('reads again only when enough of what is hidden would show', () => {
+    expect(worthReading([{ x: 0, y: 90, w: 100, h: 10 }], whole)).toBe(true);
+    expect(worthReading([{ x: 0, y: 97, w: 100, h: 200 }], whole)).toBe(false);
+    expect(worthReading([{ x: 0, y: 60, w: 100, h: 200 }], whole)).toBe(true);
+    expect(worthReading([], whole)).toBe(false);
   });
 });

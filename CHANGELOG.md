@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- **Blur text in charts: no chart is counted as blurred before it was read.** A chart whose pixels the page does not give away (WebGL, or one holding a picture from another site) is read from a screenshot, so one further down the page was skipped, left readable and still counted. It is now hidden until you scroll to it and it has been read, and the badge says how many are hidden.
+- **Such a chart is masked again when its data changes.** The change was never noticed. While one is on screen, the extension now compares a screenshot of the tab with the last one about once a second, in memory on the device.
+- **Charts that appear after the blur started are masked too** (another report page, a filter, a late load): hidden as they appear, then read.
+- **A chart drawn again while it was being read is read again.** The newer drawing was taken for the one that had been read.
+- **A row of decimals with its total ("12.4 15.1 27.5") no longer breaks the masked image.** Copy, download and the receipt stopped with an error, and a batch stopped at that file. An image that cannot be finished in a batch is now held back and the others go on.
+
 ## [0.15.0] - 2027-01-01
 
 The check asks about what it cannot judge. Before, a picture could turn green with a working QR code, a column of birth years or a customer called "Target" still readable. Found on the device like everything else: no new download, stored file, permission or request.

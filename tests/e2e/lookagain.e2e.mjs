@@ -30,12 +30,14 @@ const PLAIN = pageHtml('<h2 style="position:absolute;left:30px;top:10px">Sales P
   + tableHtml([['Region', 'Customer Segment', 'Launch Year', 'Status'], ['EMEA', 'Retail', '2019', 'Active'], ['APAC', 'Online', '2023', 'Active'], ['AMER', 'Direct', '2016', 'Closed'], ['LATAM', 'Partner', '2021', 'Active']], 40, 80)
   + tableHtml([['Year', 'Sales'], ['2024', '$1,204'], ['2025', '$1,388'], ['2026', '$1,410']], 40, 330));
 
+const DECIMALS = pageHtml(tableHtml([['Region', 'Q1', 'Q2', 'Total'], ['North', '12.4', '15.1', '27.5']], 40, 80));
+
 let failures = 0;
 const check = (cond, msg) => { console.log(`  ${cond ? '✓' : '✗'} ${msg}`); if (!cond) failures++; };
 const browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {});
 const shoot = async html => { const p = await browser.newPage({ viewport: { width: 1200, height: 640 } }); await p.setContent(html); const b = await p.screenshot(); await p.close(); return b; };
 const keep = async (name, buf) => { if (process.env.OUT) await writeFile(join(process.env.OUT, name), buf); return buf; };
-const risky = await keep('risky.png', await shoot(RISKY)), plain = await keep('plain.png', await shoot(PLAIN));
+const risky = await keep('risky.png', await shoot(RISKY)), plain = await keep('plain.png', await shoot(PLAIN)), decimals = await keep('decimals.png', await shoot(DECIMALS));
 const file = (buffer, name) => ({ name, mimeType: 'image/png', buffer });
 const pageErrors = [], offsite = [];
 async function open(init) {
@@ -151,6 +153,19 @@ try {
   check(b1.held === 1 && /0 images passed/.test(b1.text), `the risky picture is held back for review (${b1.text})`);
   const b2 = await run(true);
   check(b2.held === 0 && /1 image passed/.test(b2.text) && await qrsIn(page, 'masked') === 0, `with "Hide everything the check is unsure of" it passes with the QR code hidden (${b2.text})`);
+
+  await page.evaluate(() => document.getElementById('btn-batch-clear').click());
+  await page.locator('#batch-file').setInputFiles([file(decimals, 'decimals.png'), file(plain, 'plain.png')]);
+  const b3 = await run(true);
+  check(b3.held === 0 && /2 images passed/.test(b3.text), `a row of decimals with its total is finished, and so is the file after it (${b3.text})`);
+  await page.evaluate(() => { const real = VSReceipt.draw; VSReceipt.draw = (...a) => { VSReceipt.draw = real; throw new Error('test'); }; });
+  const b4 = await run(true);
+  check(b4.held === 1 && /1 image passed/.test(b4.text), `an image that cannot be finished is held back and the next one still goes through (${b4.text})`);
+  const sums = await page.evaluate(() => {
+    const T = window.__DSC.test, row = (...t) => t.map((text, i) => ({ text, x: 100 + i * 150, y: 80, w: 60, h: 20 })), links = T.totalLinks(row('12.4', '15.1', '27.5'));
+    const [[m, v]] = [...links]; return { m: m.text, v, shown: T.fakeValue(m.text, 5, v) };
+  });
+  check(sums.m === '27.5' && typeof sums.v === 'number' && /^\d\d\.\d$/.test(sums.shown) && sums.shown !== '27.5', `the invented total is a number with the same decimals (27.5 → ${sums.shown})`);
 
   console.log('The desktop app (its shell simulated)');
   const desk = await open(() => { window.__copies = []; window.__TAURI__ = { core: { invoke: async (c, a) => { if (c === 'copy_png') window.__copies.push(a.dataUrl.length); } }, event: { listen: async () => () => {} } }; });
