@@ -9,6 +9,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - **Such a chart is masked again when its data changes.** The change was never noticed. While one is on screen, the extension now compares a screenshot of the tab with the last one about once a second, in memory on the device.
 - **Charts that appear after the blur started are masked too** (another report page, a filter, a late load): hidden as they appear, then read.
 - **A chart drawn again while it was being read is read again.** The newer drawing was taken for the one that had been read.
+- **A name beside a number is no longer drawn back into the masked image.** *Replace numbers* invents the digits and draws the letters around them as they were, so a campaign ("bf_koelpin_50"), a handle ("@bradford22"), a web address or a spreadsheet formula showed the name it was hiding, and the check still passed. Only units, months and safe words may now stand beside an invented number; anything else is a grey box. In the replica, every word of such a code is replaced, not only the first.
 - **A row of decimals with its total ("12.4 15.1 27.5") no longer breaks the masked image.** Copy, download and the receipt stopped with an error, and a batch stopped at that file. An image that cannot be finished in a batch is now held back and the others go on.
 
 ## [0.15.0] - 2027-01-01

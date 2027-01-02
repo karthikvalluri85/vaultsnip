@@ -81,11 +81,12 @@ standard balanced regional seasonal general premium classic central coastal nati
     const by = BYLEN;
     return String(text).split(/(\s+)/).map(part => {
       if (/^\s+$/.test(part) || !/\p{L}/u.test(part)) return part;
-      const letters = part.replace(/[^\p{L}]/gu, ''), n = letters.length;
-      let w = poolWord(Math.max(2, n), r, letters.toLowerCase(), by);
-      if (part === part.toUpperCase() && n > 1) w = w.toUpperCase();
-      else if (/^\p{Lu}/u.test(part)) w = w[0].toUpperCase() + w.slice(1);
-      return part.replace(/\p{L}+(?:[\p{L}'’-]*\p{L})?/u, w);
+      // every run of letters in it: "webinar_reichel" holds two words, and the second may be the name
+      return part.replace(/\p{L}+(?:[\p{L}'’-]*\p{L})?/gu, run => {
+        const letters = run.replace(/[^\p{L}]/gu, ''), n = letters.length;
+        const w = poolWord(Math.max(2, n), r, letters.toLowerCase(), by);
+        return run === run.toUpperCase() && n > 1 ? w.toUpperCase() : /^\p{Lu}/u.test(run) ? w[0].toUpperCase() + w.slice(1) : w;
+      });
     }).join('');
   }
   // Dates. Every date on a page moves back by the same made-up number of months (dateShift(seed)), in its own format:
@@ -262,10 +263,10 @@ standard balanced regional seasonal general premium classic central coastal nati
         && ((w.x + w.w <= m.x + 2 && m.x - (w.x + w.w) < Math.max(m.h, w.h) * 1.2) || (w.x >= m.x + m.w - 2 && w.x - (m.x + m.w) < Math.max(m.h, w.h) * 1.2)));
     };
     // letters inside a number or a code ("bf_koelpin_50", "/customers/koelpin/case-study") would show the name the mask
-    // hid: each run of three letters or more that is not a safe word becomes a plain word, the same one wherever the
+    // hid: each run of two letters or more that is not a safe word or a unit becomes a plain word, the same one wherever the
     // same run appears on the page
     const safe = helpers && helpers.safeWord ? helpers.safeWord : () => false;
-    const letters = text => String(text).replace(/\p{L}{3,}/gu, run => {
+    const letters = text => String(text).replace(/\p{L}{2,}/gu, run => {
       if (safe(run)) return run;
       const w = poolWord(run.length, seeded(hash(run.toLowerCase()) ^ seed), run.toLowerCase());
       return run === run.toUpperCase() ? w.toUpperCase() : /^\p{Lu}/u.test(run) ? w[0].toUpperCase() + w.slice(1) : w;

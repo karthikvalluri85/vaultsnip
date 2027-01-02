@@ -792,6 +792,12 @@ customer service staff agent team people everyone nobody someone something nothi
   // "29 °C"). It never equals the real value. Numbers stacked as an axis share one factor, so the scale still reads in
   // order. Years stay; dates become another valid date in the same year.
   const isNumberMask = m => m.type === 'Number or money' || (m.type === 'Added after check' && /\d/.test(m.text || ''));
+  // Only the digits of a number are invented; the letters around them are drawn as they were read. So they may show only
+  // when they say nothing: a unit, a month or a safe word. "bf_koelpin_50" or "@bradford22" would put the hidden name back.
+  const UNITS = new Set('bn mn mm tn mio mrd am pm st nd rd th pp bp bps mg kg km cm mb gb tb kb hr hrs min mins sec secs yr yrs mo wk wks kw kwh mwh gwh mhz ghz'.split(' '));
+  const besideNumber = w => UNITS.has(w.toLowerCase()) ? !clientNames().includes(w.toLowerCase()) : (w.length < 2 ? /^[A-Za-zµºª]$/.test(w) : !classify(w) || (!!window.VSSynth && VSSynth.monthOf(w) >= 0 && classify(w) !== 'Client name'));
+  const lettersSafe = text => (String(text || '').match(/[\p{L}\p{M}]+/gu) || []).every(besideNumber);
+  const redrawn = m => isNumberMask(m) && (!m.text || m.text === '(table column)' || lettersSafe(m.text));   // otherwise a grey box
   function seeded(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
   function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
   // two significant figures: 64,947 → 65,000, 0.0734 → 0.073
@@ -1012,13 +1018,13 @@ customer service staff agent team people everyone nobody someone something nothi
       if (best < 60) ink = (bgC[0] + bgC[1] + bgC[2]) / 3 > 128 ? [40, 40, 40] : [235, 235, 235];
       return { bg: `rgb(${bgC.join(',')})`, ink: `rgb(${ink.join(',')})`, bold: dark / (w * h) > 0.22 };
     };
-    const plainNums = masks.filter(m => isNumberMask(m) && m.text && m.text !== '(table column)');
-    const nums = masks.filter(isNumberMask), blocks = masks.filter(m => m.text === '(table column)'), axes = axisFactors(plainNums), totals = totalLinks(plainNums);
+    const plainNums = masks.filter(m => redrawn(m) && m.text && m.text !== '(table column)');
+    const nums = masks.filter(redrawn), blocks = masks.filter(m => m.text === '(table column)'), axes = axisFactors(plainNums), totals = totalLinks(plainNums);
     const exact = m => axes.has(m) ? axes.get(m) : totals.has(m) ? totals.get(m) : undefined;
-    masks.forEach(m => {
-      x.fillStyle = isNumberMask(m) || blocks.includes(m) ? colours(m).bg : '#787c82';
-      x.fillRect(m.x * scale, m.y * scale, m.w * scale, m.h * scale);
-    });
+    // grey boxes go over a column's plain cover, so a hidden label looks hidden rather than missing
+    const plain = m => redrawn(m) || blocks.includes(m), fillBox = (m, c) => { x.fillStyle = c; x.fillRect(m.x * scale, m.y * scale, m.w * scale, m.h * scale); };
+    masks.filter(plain).forEach(m => fillBox(m, colours(m).bg));
+    masks.filter(m => !plain(m)).forEach(m => fillBox(m, '#787c82'));
     nums.forEach(m => {
       if (!m.text || m.text === '(table column)') return;
       const c = colours(m), value = fakeValue(m.text, hash(m.text + '|' + Math.round(m.x) + '|' + Math.round(m.y)), exact(m));
@@ -2567,7 +2573,7 @@ customer service staff agent team people everyone nobody someone something nothi
     const px = pixels(), hide = S.masks.filter(m => m.on), codes = px && window.VSLook ? VSLook.qrCodes({ width: px.W, height: px.H, data: px.d }).filter(c => hiddenShare(c, hide) > 0.6) : [];
     const inCode = m => codes.some(c => hiddenShare(m, [c]) > 0.5);
     const toks = VSSynth.tokens(joinEmails(S.masks.filter(m => m.on && !underBlur(m) && !inCode(m)).map(m => Object.assign({}, m))).flatMap(splitAtColumns), S.words);
-    const values = VSSynth.local(toks, { fakeValue, axisFactors, safeWord: w => !classify(w) }, S.seed);
+    const values = VSSynth.local(toks, { fakeValue, axisFactors, safeWord: besideNumber }, S.seed);
     // masks are in the reading copy's pixels; the replica is drawn on the full-size picture, so each box is scaled up
     const full = S.img.full || S.img, k = full.width / S.img.width;
     const map = VSSynth.combine(toks, values).map(p => Object.assign(p, { x: p.x * k, y: p.y * k, w: p.w * k, h: p.h * k },
@@ -2704,5 +2710,5 @@ customer service staff agent team people everyone nobody someone something nothi
 
   // expose for tests
   window.__DSC = S;
-  S.test = { totalLinks, drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, lookAgain, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
+  S.test = { totalLinks, lettersSafe, drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, lookAgain, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
 })();
