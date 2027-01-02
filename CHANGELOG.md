@@ -4,12 +4,33 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.15.1] - 2027-01-02
+
+### Added
+- **Blur text in charts covers SVG charts, pictures and embedded reports**, not only charts drawn on canvas. The words of an SVG chart are taken from the page itself, so new or moved text is hidden in the same frame. A report in a frame, from any site, is read from a screenshot of the tab, and takes no clicks or scrolling while the blur is on, so nothing unread can be scrolled into view. Charts shown full screen or in a dialog stay covered.
+- **Areas of very small text are a finding to review.** A dashboard shown as a thumbnail has text three or four pixels tall, which the readers partly miss; the check now says so, and **Hide everything uncertain** covers the whole area. The text finder also looks at the picture twice as large, so most such text is masked to begin with.
+- The extension says so when a page cannot be blurred (browser pages, the stores, the PDF viewer): a red mark on its button.
+
+### Changed
+- **Saved files no longer carry the original file name**, which can name a client or a person: *screenshot-masked.png*, and *screenshot-1*, *-2*… in a batch, whose list says which is which. The receipt shows the new name.
+- **Reloading or closing the page asks first** while a picture is open.
+- The extension needs Chrome or Edge 116 or later, its policy allows no connection outside the package, and the licences travel with it.
+
 ### Fixed
+- **Picking a saved policy takes effect.** The fields changed but the masks did not, and the strip stayed green. It now asks to be re-applied, as typing does, also when the change comes while the check is running; the next picture keeps the policy that is picked.
+- **No green strip when an on-device check could not run.** The strip says which, and **Check again** tries it once more.
+- **A reading too short for its line no longer vouches for it.** "+6.4% vs PY" read as "H", a safe letter, stayed readable.
+- **The chart blur is never see-through.** On a chart drawn without a background, or at a chart's edge, letters showed faintly through it. Light text on a dark page is read there too.
+- **Chart blur boxes sit right on stretched charts and charts with a border**, and a chart read again after a change is checked a second time, as on the first run.
+- **A text reader that never starts is restarted**, in the app and in the chart blur, instead of leaving the picture or the chart waiting for ever. If the unread-text check cannot run, the chart stays hidden.
+- Cancelling the page question of a PDF opens nothing (it opened page 1).
+- "2!" read in the middle of a safe word ("internal") is no longer a finding.
 - **Blur text in charts: no chart is counted as blurred before it was read.** A chart whose pixels the page does not give away (WebGL, or one holding a picture from another site) is read from a screenshot, so one further down the page was skipped, left readable and still counted. It is now hidden until you scroll to it and it has been read, and the badge says how many are hidden.
 - **Such a chart is masked again when its data changes.** The change was never noticed. While one is on screen, the extension now compares a screenshot of the tab with the last one about once a second, in memory on the device.
 - **Charts that appear after the blur started are masked too** (another report page, a filter, a late load): hidden as they appear, then read.
 - **A chart drawn again while it was being read is read again.** The newer drawing was taken for the one that had been read.
 - **A name beside a number is no longer drawn back into the masked image.** *Replace numbers* invents the digits and draws the letters around them as they were, so a campaign ("bf_koelpin_50"), a handle ("@bradford22"), a web address or a spreadsheet formula showed the name it was hiding, and the check still passed. Only units, months and safe words may now stand beside an invented number; anything else is a grey box. In the replica, every word of such a code is replaced, not only the first.
+- **A name is hidden whole, or not at all.** On a faint, busy or blurred background the reader can read a name in pieces ("A", "ro", "n" for "Aaron"); the pieces that looked harmless stayed readable on either side of the mask, and the check passed. A mask over words now grows along its line to the next space.
 - **A row of decimals with its total ("12.4 15.1 27.5") no longer breaks the masked image.** Copy, download and the receipt stopped with an error, and a batch stopped at that file. An image that cannot be finished in a batch is now held back and the others go on.
 
 ## [0.15.0] - 2027-01-01

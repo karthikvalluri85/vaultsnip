@@ -34,7 +34,7 @@ Also included
 • Blur every chart shape in one click when a trend or a proportion is itself confidential.
 • Each finding of the check comes with a close-up, likely leaks first.
 • A safe-to-share receipt (PNG or PDF) lists what was hidden (counts and kinds, never the text) and the image's SHA-256 fingerprint.
-• Right-click "Blur text in charts on this page" (Alt+Shift+B) blurs sensitive text inside charts on a live page.
+• Right-click "Blur text in charts on this page" (Alt+Shift+B) blurs sensitive text inside charts on a live page, embedded reports included. Text outside charts is not blurred: snip the tab for that.
 • Per-client policies, batch masking and PDF pages for teams that do this every day.
 
 Reads English dashboards.

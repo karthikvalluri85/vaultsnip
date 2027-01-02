@@ -2,7 +2,8 @@
   "manifest_version": 3,
   "name": "VaultSnip",
   "short_name": "VaultSnip",
-  "version": "0.15.0",
+  "version": "0.15.1",
+  "minimum_chrome_version": "116",
   "description": "Blur sensitive text in any screenshot, on your device, in seconds. Free, offline, nothing sent or stored.",
   "action": {
     "default_title": "Snip this tab with VaultSnip",
@@ -38,6 +39,6 @@
     }
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' data: blob:"
   }
 }

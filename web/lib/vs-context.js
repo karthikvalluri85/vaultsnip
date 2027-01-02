@@ -359,6 +359,86 @@ var VSContext = (function(exports) {
 		}
 		return thick >= 2;
 	}
+	// src/shared/whole-word.ts
+	/** The left and right edge of the letters of the words a box touches, or null when it covers them already. */
+	function wholeWord(px, g) {
+		if (g.h < 4 || g.w < 2) return null;
+		const { width: W, height: H, data: d } = px, h = g.h, x0 = Math.max(0, Math.round(g.x)), x1 = Math.min(W - 1, Math.round(g.x + g.w)), y0 = Math.max(0, Math.round(g.y)), y1 = Math.min(H - 1, Math.round(g.y + g.h));
+		const at = (x, y) => (y * W + x) * 4, ring = [], line = [], add = (x, y) => {
+			if (x >= 0 && y >= 0 && x < W && y < H) ring.push(at(x, y));
+		};
+		for (let x = x0 - 2; x <= x1 + 2; x += 2) {
+			add(x, y0 - 2);
+			add(x, y1 + 2);
+		}
+		for (let y = y0; y <= y1; y += 2) {
+			add(x0 - 2, y);
+			add(x1 + 2, y);
+		}
+		for (let y = y0; y <= y1; y++) for (let x = Math.max(0, Math.round(x0 - h)); x <= Math.min(W - 1, x1 + h); x += 2) line.push(at(x, y));
+		let bg = [
+			0,
+			0,
+			0
+		];
+		const far = (i) => Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]);
+		if (![ring, line].some((at) => {
+			if (!at.length) return false;
+			bg = [
+				0,
+				1,
+				2
+			].map((k) => at.map((i) => d[i + k]).sort((a, b) => a - b)[at.length >> 1]);
+			return at.filter((i) => far(i) < 60).length >= at.length * .6;
+		})) return null;
+		let most = 0;
+		for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) most = Math.max(most, far(at(x, y)));
+		if (most < 50) return null;
+		const cut = Math.max(36, Math.min(90, most * .35)), reach = Math.round(h * 8), from = Math.max(0, x0 - reach), to = Math.min(W - 1, x1 + reach);
+		const bands = [];
+		for (let y = y0; y <= y1; y++) {
+			let ruled = false, any = false;
+			for (let x = from, run = 0; x <= to + 1; x++) {
+				if (x <= to && far(at(x, y)) > cut) {
+					run++;
+					if (x >= x0 && x <= x1) any = true;
+					continue;
+				}
+				if (run >= h * 2.5 && x > x0 && x - run <= x1) ruled = true;
+				run = 0;
+			}
+			if (ruled || !any) continue;
+			const b = bands[bands.length - 1];
+			if (b && y - b[b.length - 1] <= 2) b.push(y);
+			else bands.push([y]);
+		}
+		const tallest = Math.max(0, ...bands.map((b) => b.length)), lines = bands.filter((b) => b.length >= tallest * .5);
+		if (tallest < 3) return null;
+		const inkedOn = (rows) => (x) => rows.some((y) => far(at(x, y)) > cut);
+		const above = Math.max(0, y0 - Math.round(h * .6)), below = Math.min(H - 1, y1 + Math.round(h * .6));
+		const shape = (x) => {
+			for (let y = above; y <= below; y++) if (far(at(x, y)) <= cut) return false;
+			return true;
+		};
+		const space = Math.max(2, Math.round(Math.min(h, tallest * 1.2) * .2));
+		const walk = (inked, edge, step) => {
+			let miss = 0, last = edge;
+			for (let x = edge; miss <= space && (step > 0 ? x >= x0 : x <= x1) && !inked(x); x -= step) miss++;
+			for (let x = edge + step; x >= from && x <= to && miss <= space; x += step) {
+				if (shape(x)) break;
+				if (inked(x)) {
+					last = x;
+					miss = 0;
+				} else miss++;
+			}
+			return last;
+		};
+		const on = lines.map(inkedOn), L = Math.min(...on.map((f) => walk(f, x0, -1))), R = Math.max(...on.map((f) => walk(f, x1, 1)));
+		return L === x0 && R === x1 ? null : {
+			x0: L,
+			x1: R
+		};
+	}
 	// src/content/context-classifier.ts
 	var CONTEXT_TYPE = "Name in context";
 	var UNREAD_TYPE = "Unread text";
@@ -514,5 +594,6 @@ var VSContext = (function(exports) {
 	exports.isShapes = isShapes;
 	exports.moduleWorker = moduleWorker;
 	exports.unreadParts = unreadParts;
+	exports.wholeWord = wholeWord;
 	return exports;
 })({});

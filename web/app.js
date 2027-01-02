@@ -346,8 +346,9 @@ acquire midwest northeast northwest southeast southwest excel sheet sheets workb
         if (own && own.failed) throw new Error('the reading was stopped');
         slot.weight = weight || 1; slot.prog = 0; slot.job = job;
         try {
-          const w = await (slot.p || startReader(slot));
-          if (kind === 'block') await w.setParameters({ tessedit_pageseg_mode: '6' });
+          // (starting it, and setting it up, can hang like a reading can)
+          const w = await watched(slot.p || startReader(slot), slot, 0);
+          if (kind === 'block') await watched(w.setParameters({ tessedit_pageseg_mode: '6' }), slot, 0);
           const canvas = make();
           // tests can make the next readings hang, to prove the watchdog recovers
           // (silent, or repeating the same progress figure for a while)
@@ -364,7 +365,7 @@ acquire midwest northeast northwest southeast southwest excel sheet sheets workb
           if (stuck) stuck.then(w => w.terminate()).catch(() => {});
           if (attempt >= 1) throw new Error('it stopped responding twice. Please try again; closing other tabs can help.');
         } finally {
-          if (kind === 'block' && slot.p) await (await slot.p).setParameters({ tessedit_pageseg_mode: '11' }).catch(() => {});
+          if (kind === 'block' && slot.p) await watched(slot.p.then(w => w.setParameters({ tessedit_pageseg_mode: '11' })), slot, 0).catch(() => { slot.p = null; });   // a reader left in the wrong mode is not used again
         }
       }
     } finally {
@@ -667,13 +668,25 @@ customer service staff agent team people everyone nobody someone something nothi
     if (L === x0 && R === x1 && T === y0 && B === y1) return null;
     return { x: L - 2, y: T - 2, w: R - L + 5, h: B - T + 5 };
   }
+  // a mask over words covers whole words: a name read in pieces is not left half readable (src/shared/whole-word.ts)
+  function wholeWord(g) { const P = pixels(); return P && window.VSContext ? VSContext.wholeWord({ width: P.W, height: P.H, data: P.d }, g) : null; }
+  // the same box, widened to whole words
+  function toWholeWords(box, core) {
+    const e = wholeWord(core || box);
+    if (!e) return box;
+    const x = Math.min(box.x, e.x0 - 2), r = Math.max(box.x + box.w, e.x1 + 3);
+    return Object.assign(box, { x, w: r - x });
+  }
+  const isWords = m => !/Number|Identifier/.test(m.type || '');
   function markOnly(w) {
     const regs = S.unread && S.unread.on && S.unread.state === 'ready' && S.unread.regions;
     if (!regs || /\d/.test(w.text) || !(w.conf < 60)) return false;
     const letters = (w.text.match(/[A-Za-z]/g) || []).length;
     return letters <= 3 && w.text.replace(/\s/g, '').length <= 4 && !regs.some(r => overlap(r, w) > 0.2);
   }
+  const policyKey = () => $('client-names').value + '\n' + $('extra-allow').value;
   function buildMasks(words) {
+    S.policyUsed = policyKey();
     const keep = S.keepComments;
     S.commentVocab = new Set();
     // kept comment words read with good confidence: the check does not second-guess re-readings of these pixels
@@ -703,7 +716,11 @@ customer service staff agent team people everyone nobody someone something nothi
       } else groups.push({ x: w.x, y: w.y, w: w.w, h: w.h, type: w.type, text: w.text, on: true, src: 'auto', conf: w.conf });
     });
     // core: the box before it grew to the ink, for the unread-text check, which judges the reader's own coverage
-    const out = groups.map(g => { const p = Math.max(3, g.h * 0.18), ink = inkBox(g), core = { x: g.x - p, y: g.y - p, w: g.w + 2 * p, h: g.h + 2 * p }; return Object.assign(g, unionBox(core, ink), ink ? { core } : {}); });
+    const out = groups.map(g => { const p = Math.max(3, g.h * 0.18), ink = inkBox(g), core = { x: g.x - p, y: g.y - p, w: g.w + 2 * p, h: g.h + 2 * p }; const seen = { x: g.x, y: g.y, w: g.w, h: g.h }, grown = Object.assign(g, unionBox(core, ink), ink ? { core } : {});
+      if (!isWords(g)) return grown;
+      const x = g.x, w = g.w;
+      toWholeWords(grown, seen);
+      return g.x !== x || g.w !== w ? Object.assign(grown, { core }) : grown; });
     return out.concat(columnFill(out));
   }
   // Table columns: when three or more number masks stack in one column, the whole column is masked, so
@@ -1088,6 +1105,34 @@ customer service staff agent team people everyone nobody someone something nothi
   // any part not covered by a mask or by a word read confidently and kept is masked as unread text. It only adds masks.
   // The text detector needs only the picture, so it can start as soon as the picture is in, and run (in its worker)
   // while the reader reads; its regions are then waiting when the reading ends. Resolves to the raw regions, or the error.
+  const inUnits = (r, kx, ky) => { const b = q => ({ x: q.x * kx, y: q.y * ky, w: q.w * kx, h: q.h * ky }); return Object.assign({}, r, b(r), r.core ? { core: b(r.core) } : {}, r.len ? { len: r.len * kx, thick: r.thick * kx } : {}); };
+  // Text four or five pixels tall (a dashboard shown as a thumbnail) is too small for the detector at the picture's own
+  // size, and for the reader too: nothing would know it is there. So it looks again at the picture twice as large, in
+  // parts, and what it finds that is that small and that it had not found before is added.
+  const TINY_TEXT = 9, SMALL_PARTS = 6;
+  async function detectSmall(img, known) {
+    const side = S.unread.limit / 2, over = 40, nx = Math.ceil(img.width / (side * 1.25)), ny = Math.ceil(img.height / (side * 0.8)), out = [];
+    if (nx * ny > SMALL_PARTS) return out;   // a picture that large shows its small print large enough
+    const inAny = (r, list) => { const k = r.core || r, x = k.x + k.w / 2, y = k.y + k.h / 2; return list.some(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h); };
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const x0 = Math.max(0, Math.floor(i * img.width / nx) - over), y0 = Math.max(0, Math.floor(j * img.height / ny) - over);
+      const x1 = Math.min(img.width, Math.ceil((i + 1) * img.width / nx) + over), y1 = Math.min(img.height, Math.ceil((j + 1) * img.height / ny) + over);
+      const c = document.createElement('canvas'); c.width = Math.ceil((x1 - x0) / 16) * 32; c.height = Math.ceil((y1 - y0) / 16) * 32;   // twice as large, in the detector's steps of 32
+      const x = c.getContext('2d', { willReadFrequently: true });
+      x.fillStyle = '#ffffff'; x.fillRect(0, 0, c.width, c.height); x.imageSmoothingQuality = 'high';
+      x.drawImage(img, x0, y0, x1 - x0, y1 - y0, 0, 0, (x1 - x0) * 2, (y1 - y0) * 2);
+      const d = x.getImageData(0, 0, c.width, c.height);
+      const found = await ctxClient.detect({ width: d.width, height: d.height, data: d.data });
+      for (const q of found) {
+        const r = inUnits(q, 0.5, 0.5), k = r.core || r;
+        // cut by an edge this part shares with its neighbour: whole over there
+        if ((x0 > 0 && k.x < 2) || (y0 > 0 && k.y < 2) || (x1 < img.width && k.x + k.w > x1 - x0 - 2) || (y1 < img.height && k.y + k.h > y1 - y0 - 2)) continue;
+        [r, r.core].filter(Boolean).forEach(b => { b.x += x0; b.y += y0; });
+        if (Math.min(k.w, k.h) <= TINY_TEXT && !inAny(r, known) && !inAny(r, out)) out.push(r);
+      }
+    }
+    return out;
+  }
   function startDetect() {
     if (!S.unread.on || !window.VSContext || !S.img) return null;
     const img = S.img;
@@ -1100,7 +1145,10 @@ customer service staff agent team people everyone nobody someone something nothi
       x.drawImage(img, 0, 0, c.width, c.height);
       const d = x.getImageData(0, 0, c.width, c.height);
       const regions = await ctxClient.detect({ width: d.width, height: d.height, data: d.data });
-      return { img, regions, kx: img.width / size.width, ky: img.height / size.height };
+      const kx = img.width / size.width, ky = img.height / size.height, t0 = performance.now();
+      const small = await detectSmall(img, regions.map(r => ({ x: r.x * kx, y: r.y * ky, w: r.w * kx, h: r.h * ky })));
+      S.unread.smallMs = Math.round(performance.now() - t0);
+      return { img, regions: regions.concat(small.map(r => inUnits(r, 1 / kx, 1 / ky))), kx, ky };
     })().catch(error => ({ img, error }));
   }
   // The detector sometimes cuts a small slanted label in two ("2026-0" and "6-05-01"), and neither half reads as a
@@ -1366,11 +1414,13 @@ customer service staff agent team people everyone nobody someone something nothi
       r.slantRead = slanted && best.conf >= SECOND_LOOK_DATE_CONF ? reading : null;
       r.date = r.slantRead && window.VSSynth && VSSynth.fakeDate(reading, 1) ? reading : null;
       if (r.date) { wordsIn(r).forEach(w => { w.inDate = true; }); continue; }
+      // a reading far too short for the line it stands for ("H" for the whole of "+6.4% vs PY") is not what is written there
+      const along = slanted ? r.len : k.w, across = slanted ? r.thick : k.h, fills = along <= 2.2 * Math.max(1, best.words.map(w => w.text).join(' ').length) * across;
       // a slanted label read confidently as safe words: the page reader's scraps of it are not masked
-      const readSafe = best.conf >= SECOND_LOOK_CONF && best.words.some(w => /\p{L}/u.test(w.text)) && best.words.every(w => !classify(w.text));
+      const readSafe = fills && best.conf >= SECOND_LOOK_CONF && best.words.some(w => /\p{L}/u.test(w.text)) && best.words.every(w => !classify(w.text));
       if (r.scraps && readSafe) r.scraps.forEach(w => { w.lookSafe = true; });
       r.lookWords = readSafe ? best.words.map(w => w.text) : null;   // the safe words it read there, for the check (verify)
-      r.safe = (best.conf >= SECOND_LOOK_CONF && best.words.some(w => /\p{L}/u.test(w.text)) && best.words.every(w => !classify(w.text)))
+      r.safe = readSafe
         // a mark the size of one character in which no letter or digit can be found, however it is read: a line marker,
         // a tick, a bullet or a divider, not text
         || (glyphSized && !sawCharacters)
@@ -1399,6 +1449,7 @@ customer service staff agent team people everyone nobody someone something nothi
     // is one mask over the whole label, along its slant
     const parts = S.unread.regions.filter(r => !r.safe && !r.blob && !r.date).flatMap(r => {
       const ps = VSContext.unreadParts([r], cover);
+      if (!(Math.abs(r.angle || 0) > 3)) ps.forEach(p => toWholeWords(p));   // a part that ends inside a word takes the rest of it (not along a slant)
       return ps.map(p => (r.read && ps.length === 1 && p.w * p.h >= 0.7 * r.w * r.h ? Object.assign(p, { read: r.read }, r.weak ? { weak: true } : {}) : p));
     });
     const dated = S.unread.regions.filter(r => r.date).map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h, read: r.date, slant: { angle: r.angle, len: r.len, thick: r.thick } }));
@@ -1408,14 +1459,17 @@ customer service staff agent team people everyone nobody someone something nothi
         p.read ? { read: p.read } : {}, p.weak ? { weak: true } : {}, p.slant ? { slant: p.slant } : {});
     });
   }
-  const allMasks = () => { const base = buildMasks(S.words).concat(contextMasks()); return base.concat(unreadMasks(base)); };
+  const allMasks = () => { const base = buildMasks(S.words).concat(contextMasks().map(m => toWholeWords(m))); return base.concat(unreadMasks(base)); };
+  // the store package carries its models; the web app fetches each once
+  const modelsIncluded = !!(window.VAULTSNIP_CONFIG && window.VAULTSNIP_CONFIG.mlGzip === false);
+  if (modelsIncluded) document.querySelectorAll('.model-how').forEach(e => { e.textContent = 'is included'; });
   function renderCtxNote() {
     const n = S.masks.filter(m => m.type === 'Name in context').length;
     $('ctx-note').textContent = !S.ctx.on ? 'Off. Safe words stay as listed; click any of them below to mask it.'
       : S.ctx.state === 'running' ? 'Looking for names among safe words on this device…'
       : S.ctx.state === 'error' ? 'The on-device name check could not run here, so only the rules above apply. Check the safe words below.'
       : S.ctx.state === 'ready' ? (n ? `Found ${n} safe word${n > 1 ? 's' : ''} used as a name (brown boxes). Untick any in the mask list if wrong.` : 'No safe word here looks like a name.')
-      : 'Catches safe words used as names, such as "May Chen" or "Delta Airlines". Runs on this device; the 19 MB model downloads once. It only adds masks.';
+      : 'Catches safe words used as names, such as "May Chen" or "Delta Airlines". Runs on this device; the 19 MB model ' + (modelsIncluded ? 'is included' : 'downloads once') + '. It only adds masks.';
   }
 
   /* ---------------- verification gate (independent re-scan) ---------------- */
@@ -1474,6 +1528,9 @@ customer service staff agent team people everyone nobody someone something nothi
     const looked = regs ? regs.filter(r => r.lookWords && r.lookWords.length) : [];
     const vouched = w => looked.some(r => { const k = r.core || r, a = letters(w.text), b = letters(r.lookWords.join(''));
       return a.length && Math.abs(a.length - b.length) <= 1 && within(w, { x: k.x - 2, y: k.y, w: k.w + 4, h: k.h }); });
+    // One or two characters with a digit ("2!" for the "al" of "internal"), well inside a longer word the first reader was
+    // sure of, are that word's own letters read by themselves: a real digit there would have spoilt the first reading.
+    const insideSure = w => /\d/.test(w.text) && w.text.replace(/\s/g, '').length <= 2 && safeSeen.some(v => v.conf >= 90 && letters(v.text).length >= 5 && !/\d/.test(v.text) && within(w, v) && w.w < 0.5 * v.w);
     const flags = [], setAside = [];
     let marks = 0;
     // A digit or two (or a symbol) read where neither the first reader nor the text detector saw any text, at least a
@@ -1488,7 +1545,7 @@ customer service staff agent team people everyone nobody someone something nothi
     all.forEach(w => {
       if (w.conf < (/\d/.test(w.text) ? 20 : 45)) return;
       if (noText(w) && !/\d/.test(w.text) && w.text.replace(/\s/g, '').length <= 3) { marks++; if (S.test) (S.test.dropped = S.test.dropped || []).push({ why: 'no text', t: w.text, c: w.conf, x: w.x, y: w.y, w: w.w, h: w.h }); return; }
-      if (rereadsSafe(w) || partOfSafe(w) || vouched(w)) { marks++; if (S.test) (S.test.dropped = S.test.dropped || []).push({ why: 'reread', t: w.text, c: w.conf, x: w.x, y: w.y, w: w.w, h: w.h }); return; }
+      if (rereadsSafe(w) || partOfSafe(w) || vouched(w) || insideSure(w)) { marks++; if (S.test) (S.test.dropped = S.test.dropped || []).push({ why: 'reread', t: w.text, c: w.conf, x: w.x, y: w.y, w: w.w, h: w.h }); return; }
       const cx = w.x + w.w / 2, cy = w.y + w.h / 2;
       if (active.some(m => cx >= m.x && cx <= m.x + m.w && cy >= m.y && cy <= m.y + m.h)) return;
       if (shown.some(m => cx >= m.x && cx <= m.x + m.w && cy >= m.y && cy <= m.y + m.h)) return;
@@ -1527,6 +1584,20 @@ customer service staff agent team people everyone nobody someone something nothi
     }
     return hit / (N * N);
   }
+  // Areas full of text three or four pixels tall: a dashboard inside a picture of it, a thumbnail. At that size the text
+  // finder misses some labels whatever is done, while a person who zooms in can often still make them out.
+  const TINY_CORE = 4, TINY_MANY = 8;
+  function tinyAreas() {
+    if (!S.unread.on || S.unread.state !== 'ready') return [];
+    const cores = S.unread.regions.map(r => r.core || r), tiny = cores.filter(k => Math.min(k.w, k.h) <= TINY_CORE && Math.max(k.w, k.h) >= 2.5 * Math.min(k.w, k.h)), areas = [];
+    const near = (a, b) => Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w) < 50 && Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h) < 50;
+    tiny.forEach(k => {
+      let a = { x: k.x, y: k.y, w: k.w, h: k.h, n: 1 };
+      for (let i = areas.length - 1; i >= 0; i--) if (near(areas[i], a)) { const b = areas.splice(i, 1)[0]; a = Object.assign(unionBox(a, b), { n: a.n + b.n }); i = areas.length; }
+      areas.push(a);
+    });
+    return areas.filter(a => a.n >= TINY_MANY).map(a => ({ x: a.x - 6, y: a.y - 6, w: a.w + 12, h: a.h + 12 }));
+  }
   function lookAgain() {
     if (!window.VSLook || !S.img) return [];
     const on = S.masks.filter(m => m.on).concat(S.blurs), kept = S.masks.filter(m => !m.on && m.userOff);
@@ -1549,9 +1620,10 @@ customer service staff agent team people everyone nobody someone something nothi
     const px = pixels();
     if (px) VSLook.qrCodes({ width: px.W, height: px.H, data: px.d }).filter(b => hiddenShare(b, on) < 0.85 && hiddenShare(b, kept) < 0.85)
       .forEach(b => push('qr', [b], ['(QR code)'], 'QR code', 'Unread text', 'Anyone can scan it, and it can hold a name, an account or a link'));
+    tinyAreas().filter(b => !settled(b)).forEach(b => push('tiny', [b], ['(tiny text)'], 'Very small text', 'Unread text', 'The text here is too small to read reliably, so a name or a number may have been missed. Hide the whole area, or take a larger screenshot of it'));
     return out;
   }
-  const maskFinding = f => { partsOf(f).forEach(b => { if (YEARLIKE.test(b.text || '')) S.valueYears.add(b.text); S.masks.push({ x: b.x, y: b.y, w: b.w, h: b.h, type: 'Added after check', text: b.text, on: true, src: 'check' }); }); f.resolved = true; };
+  const maskFinding = f => { partsOf(f).forEach(b => { if (YEARLIKE.test(b.text || '')) S.valueYears.add(b.text); const m = { x: b.x, y: b.y, w: b.w, h: b.h, type: 'Added after check', text: b.text, on: true, src: 'check' }; S.masks.push(/\d/.test(b.text || '') || f.parts ? m : toWholeWords(m)); }); f.resolved = true; };
   const keepFinding = f => { partsOf(f).forEach(b => S.masks.push({ x: b.x, y: b.y, w: b.w, h: b.h, type: 'Kept by you', text: b.text, on: false, userOff: true, src: 'user' })); f.resolved = true; };
   // Blurring over a finding settles it as well as a mask does; taking the blur away opens it again.
   function blursSettle() {
@@ -1612,9 +1684,14 @@ customer service staff agent team people everyone nobody someone something nothi
     if (open.length) setStatus(`Hid ${open.length} uncertain item${open.length > 1 ? 's' : ''}. Check passed.`, false);
     return open.length;
   }
+  const checkFailed = () => (S.unread.on && S.unread.state === 'error') || (S.ctx.on && S.ctx.state === 'error');
   function updateGate() {
     const open = S.flags.filter(f => !f.resolved);
     S.gate = open.some(f => f.severity === 'block') ? 'blocked' : open.length ? 'review' : 'pass';
+    // names typed or a policy picked while the check ran are not in the masks; and no green strip when one of the
+    // on-device checks that are switched on could not run
+    if (S.policyUsed !== undefined && S.policyUsed !== policyKey()) S.gate = 'policy';
+    else if (S.gate === 'pass' && checkFailed()) S.gate = 'dirty';
     renderGate();
     autoCopy();
   }
@@ -1646,6 +1723,7 @@ customer service staff agent team people everyone nobody someone something nothi
     st.className = 'strip ' + map[0];
     st.querySelector('b').textContent = map[1];
     st.querySelector('span').textContent = map[2];
+    if (S.gate === 'dirty' && checkFailed()) { st.querySelector('b').textContent = 'A check could not run'; st.querySelector('span').textContent = 'Run the check again, or switch off the on-device AI check that failed to go on without it.'; }
     const ready = !!(S.img && S.words && S.words.length) && S.gate !== 'pending';
     ['btn-strip-copy', 'btn-strip-dl'].forEach(id => { const b = $(id); if (b) b.disabled = !ready; });
   }
@@ -1673,7 +1751,7 @@ customer service staff agent team people everyone nobody someone something nothi
       pending: ['pending', 'Not run yet', 'The check re-reads the masked image on this device.'],
       quick: ['pending', 'Quick mask ready', 'Small print, the on-device AI checks and the six re-reads are still running; they only add masks. Copy it now if it already looks right, or wait for the check.'],
       running: ['pending', 'Checking…', 'Re-reading the masked image on this device.'],
-      dirty: ['pending', 'Masks changed', 'Re-run the check before sending.'],
+      dirty: checkFailed() ? ['pending', 'A check could not run', 'Run the check again, or switch off the on-device AI check that failed to go on without it.'] : ['pending', 'Masks changed', 'Re-run the check before sending.'],
       policy: ['pending', 'Policy changed', 'Click "Re-apply policy" so the new names and words take effect. The check then runs again.'],
       // not "Pass": the check can miss what neither reader saw, and the last look is the user's
       pass: ['pass', 'Nothing found', (S.flags.length ? 'Every finding is resolved. ' : 'The check found nothing readable outside the masks. ') + 'It can still miss something: check names, years and QR codes on the masked image (Zoom 2×) before you share it.'],
@@ -1808,7 +1886,7 @@ customer service staff agent team people everyone nobody someone something nothi
       pending: 'Reading the screenshot on this device…',
       quick: `First masks are on: ${plural(hidden, 'item', 'items')} hidden so far. Small print, the AI checks and the six re-reads are still running and can only add masks.`,
       running: 'Checking the masked image again on this device…',
-      dirty: `You changed what is hidden. Run the check again to confirm nothing sensitive is readable.`,
+      dirty: checkFailed() ? 'One of the on-device checks could not run, so some text may have been missed. Run the check again.' : 'You changed what is hidden. Run the check again to confirm nothing sensitive is readable.',
       policy: 'Click "Re-apply policy" to update what is hidden with your new names and safe words.',
       blocked: `${plural(blocks, 'number or ID is', 'numbers or IDs are')} still readable. For each one, choose "Mask it", or "Not sensitive, keep it" if it is harmless (like the 5 in "Top 5").`,
       review: `${plural(open.length, 'item needs', 'items need')} your decision. Mask each one, or keep it if it is harmless.`,
@@ -2088,7 +2166,15 @@ customer service staff agent team people everyone nobody someone something nothi
   $('v-orig').onclick = () => setView('orig');
   $('v-mask').onclick = () => setView('mask');
   $('v-zoom').onclick = () => { const on = $('review-wrap').classList.toggle('zoom'); $('v-zoom').setAttribute('aria-pressed', String(on)); };
-  $('btn-recheck').onclick = () => verify();
+  $('btn-recheck').onclick = async () => {
+    if (S.gate === 'dirty' && checkFailed()) {   // an on-device check that could not run is tried again first
+      setStatus('Trying the on-device checks again…', true);
+      if (S.ctx.on && S.ctx.state === 'error') await scoreContext();
+      if (S.unread.on && S.unread.state === 'error') await detectRegions();
+      rebuildMasks(); renderTypes(); draw();
+    }
+    await verify();
+  };
   $('keep-comments').onchange = async e => {
     S.keepComments = e.target.checked;
     rebuildMasks();
@@ -2123,15 +2209,24 @@ customer service staff agent team people everyone nobody someone something nothi
     S.gate = 'dirty'; renderTypes(); draw(); await verify();
   };
   // Typing a name to mask does nothing until it is applied, so sending is blocked until then.
-  ['client-names', 'extra-allow'].forEach(id => $(id).addEventListener('input', () => {
+  const policyChanged = () => {
     if (!S.img || S.gate === 'running' || !(S.words && S.words.length)) return;
     S.gate = 'policy'; renderGate();
-  }));
+  };
+  ['client-names', 'extra-allow'].forEach(id => $(id).addEventListener('input', () => { releaseProfile(); policyChanged(); }));
 
   /* ---------------- Per-client allowlist profiles ---------------- */
   const PROFILES_KEY = 'vaultsnip-profiles-v1';
   const loadProfiles = () => { try { return JSON.parse(localStorage.getItem(PROFILES_KEY) || '{}'); } catch { return {}; } };
   const saveProfiles = p => { try { localStorage.setItem(PROFILES_KEY, JSON.stringify(p)); } catch {} };
+  let lastProfile = '';
+  // the picker names a policy only while the fields hold it
+  function releaseProfile() { const sel = $('profile-select'); if (sel) sel.value = ''; if ($('btn-del-profile')) $('btn-del-profile').disabled = true; }
+  // A new picture keeps the saved policy that is picked; names typed for the last picture alone do not carry over.
+  function freshNames() {
+    const sel = $('profile-select'), p = sel && sel.value && loadProfiles()[sel.value];
+    $('client-names').value = p ? p.clientNames || '' : '';
+  }
   function renderProfileSelect() {
     const sel = $('profile-select'); if (!sel) return;
     const profiles = loadProfiles(), names = Object.keys(profiles);
@@ -2144,12 +2239,14 @@ customer service staff agent team people everyone nobody someone something nothi
       const p = loadProfiles()[name]; if (!p) return;
       $('client-names').value = p.clientNames || ''; $('extra-allow').value = p.allowWords || '';
       if ($('btn-del-profile')) $('btn-del-profile').disabled = false;
+      lastProfile = name;
+      policyChanged();
     };
     $('btn-save-profile').onclick = () => {
-      const name = prompt('Save policy as:', $('profile-select').value || ''); if (!name) return;
+      const name = prompt('Save policy as:', $('profile-select').value || lastProfile); if (!name) return;
       const profiles = loadProfiles();
       profiles[name] = { clientNames: $('client-names').value, allowWords: $('extra-allow').value };
-      saveProfiles(profiles); renderProfileSelect(); $('profile-select').value = name;
+      saveProfiles(profiles); renderProfileSelect(); $('profile-select').value = name; lastProfile = name; $('btn-del-profile').disabled = false;
     };
     $('btn-del-profile').onclick = () => {
       const name = $('profile-select').value; if (!name || !confirm(`Delete policy "${name}"?`)) return;
@@ -2186,8 +2283,10 @@ customer service staff agent team people everyone nobody someone something nothi
       const pdf = await openPdf(f);
       let pageNum = 1;
       if (pdf.numPages > 1) {
-        const n = parseInt(prompt(`This PDF has ${pdf.numPages} pages. Which page to process? (1–${pdf.numPages})`, '1'), 10);
-        pageNum = Number.isFinite(n) && n >= 1 && n <= pdf.numPages ? n : 1;
+        const said = prompt(`This PDF has ${pdf.numPages} pages. Which page to process? (1–${pdf.numPages})`, '1');
+        if (said === null) { setStatus('', false); show('s-drop'); return; }
+        pageNum = Number(said);
+        if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > pdf.numPages) { setStatus('', false); show('s-drop'); dropError(`This PDF has pages 1 to ${pdf.numPages}. Open it again and type one of those numbers.`); return; }
       }
       await startReview(await renderPdfPage(pdf, pageNum));
     } catch (e) {
@@ -2236,7 +2335,7 @@ customer service staff agent team people everyone nobody someone something nothi
     if (!batchFiles.length) return;
     const autoHide = $('batch-hide') && $('batch-hide').checked, withReceipt = !$('batch-receipt') || $('batch-receipt').checked;
     batchResults = [];
-    const held = [];
+    const held = []; let number = 0;
     $('btn-batch-dl').hidden = true; $('btn-batch-clear').hidden = true;
     S.batch = true;
     try {
@@ -2248,7 +2347,7 @@ customer service staff agent team people everyone nobody someone something nothi
         let passed = 0, heldHere = 0;
         for (const pg of pages) {
           if (pages.length > 1) $('batch-status').textContent = `Processing ${i + 1} of ${batchFiles.length}: ${item.name}, page ${pg.page} of ${pages.length}`;
-          S.sample = null; S.fileBase = pg.base;
+          S.sample = null; S.fileBase = 'screenshot-' + (++number);   // not the file's own name: see useFile
           // one image that cannot be finished is held back; it must not stop the files after it
           try {
             await startReview(pg.canvas);
@@ -2257,6 +2356,7 @@ customer service staff agent team people everyone nobody someone something nothi
             const facts = await receiptFacts(), made = [{ name: maskedName(), blob: facts.blob }];
             if (withReceipt) made.push({ name: maskedName().replace(/\.png$/, '-receipt.png'), blob: await pngOf(VSReceipt.draw(facts, facts.image)) });
             batchResults.push(...made);
+            item.note = (item.note ? item.note + ', ' : 'saved as ') + S.fileBase;
             passed++;
           } catch (e) { console.error(e); heldHere++; held.push({ name: pg.base, canvas: pg.canvas, gate: 'error' }); }
         }
@@ -2277,7 +2377,7 @@ customer service staff agent team people everyone nobody someone something nothi
     held.forEach(h => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'btn';
       b.textContent = `Review ${h.name} (${h.gate === 'blocked' ? 'blocked' : h.gate === 'review' ? 'review needed' : h.gate === 'error' ? 'could not be finished' : 'not checked'})`;
-      b.onclick = () => { $('dlg-batch').close(); S.sample = null; S.fileBase = h.name; startReview(h.canvas); };
+      b.onclick = () => { $('dlg-batch').close(); S.sample = null; S.fileBase = ''; startReview(h.canvas); };
       box.appendChild(b);
     });
   }
@@ -2335,7 +2435,7 @@ customer service staff agent team people everyone nobody someone something nothi
     box.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
   async function openSample(s) {
-    S.sample = s;
+    S.sample = s; releaseProfile();
     $('client-names').value = s.clientNames || '';
     await startReview(await loadImage(s.image));
   }
@@ -2372,11 +2472,11 @@ customer service staff agent team people everyone nobody someone something nothi
   function dropError(msg) { const e = $('drop-err'); e.textContent = msg || ''; e.hidden = !msg; }
   async function useFile(f) {
     dropError('');
-    if (f.type === 'application/pdf') { S.sample = null; $('client-names').value = ''; S.fileBase = slug(String(f.name || '').replace(/\.[^.]+$/, '')) || 'screenshot'; await usePdf(f); return; }
+    if (f.type === 'application/pdf') { S.sample = null; freshNames(); S.fileBase = ''; await usePdf(f); return; }
     if (!/^image\/(png|jpeg|webp|gif|bmp)$/.test(f.type)) { dropError('That file is not an image VaultSnip can read. Use a PNG, JPG or WebP screenshot.'); return; }
     if (f.size > 10 * 1024 * 1024) { dropError('That image is over 10 MB. Crop it, or save it as JPG, and try again.'); return; }
-    S.sample = null; $('client-names').value = '';
-    S.fileBase = slug(String(f.name || '').replace(/\.[^.]+$/, '')) || 'screenshot';
+    // (the file's own name can name a client or a person: it is never used for what is saved, or written in the receipt)
+    S.sample = null; freshNames(); S.fileBase = '';
     const url = URL.createObjectURL(f);
     try { await startReview(await loadImage(url)); }
     catch (e) { show('s-drop'); dropError(e.message || 'That image could not be read.'); }
@@ -2708,7 +2808,10 @@ customer service staff agent team people everyone nobody someone something nothi
   // page itself would not. Not in the extension (its files are already local) and not over plain http.
   if ('serviceWorker' in navigator && !isExt && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 
+  // Reloading or closing the page loses the picture, and nothing of it is stored: ask first while one is open.
+  window.addEventListener('beforeunload', e => { if (!isDesktop && S.img && $('s-drop').hidden) { e.preventDefault(); e.returnValue = ''; } });
+
   // expose for tests
   window.__DSC = S;
-  S.test = { totalLinks, lettersSafe, drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, lookAgain, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
+  S.test = { totalLinks, wholeWord, lettersSafe, drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, lookAgain, tinyAreas, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
 })();
