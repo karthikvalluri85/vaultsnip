@@ -366,6 +366,7 @@ try {
     // full width; the footer strip that says numbers are made up sits below the picture
     return { same: img.width === S.img.width && img.height > S.img.height && img.height < S.img.height * 1.1, foot: at(4, img.height - 4), mask: at(m.x + m.w / 2, m.y + m.h / 2), tag: at(img.width - 12, img.height - 12) };
   }, png);
+  check(await page.evaluate(() => { const S = window.__DSC, w = S.words.find(w => w.text === 'Period:'); return !!w && !S.masks.some(m => m.on && m.x < w.x + w.w && m.x + m.w > w.x && m.y < w.y + w.h && m.y + m.h > w.y); }), 'a label read well is not covered by a mask for the blank paper beside it ("Period:")');
   check(dlM.suggestedFilename() === 'sample-masked.png' && px.same && px.foot.every(c => c < 60), `the masked PNG is full size, with the made-up-numbers note below it (${dlM.suggestedFilename()})`);
   check(px.mask.join() === '120,124,130', 'masks in the PNG are solid grey');
   check(px.tag.every(c => c < 110), 'the PNG carries a small "masked with VaultSnip" tag unless unticked');

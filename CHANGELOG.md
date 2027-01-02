@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 - **Picking a saved policy takes effect.** The fields changed but the masks did not, and the strip stayed green. It now asks to be re-applied, as typing does, also when the change comes while the check is running; the next picture keeps the policy that is picked.
 - **No green strip when an on-device check could not run.** The strip says which, and **Check again** tries it once more.
+- **A number read in two pieces is hidden in one.** Of "+27.8%" read as "+27" and ".8%", the 8 between them stayed readable.
+- **Initials and endings of a name are hidden with it** ("Florence Wiegand **V**", "Aaron **J.** …", "… **Jr.**"). They stayed readable as harmless single letters.
 - **A reading too short for its line no longer vouches for it.** "+6.4% vs PY" read as "H", a safe letter, stayed readable.
 - **The chart blur is never see-through.** On a chart drawn without a background, or at a chart's edge, letters showed faintly through it. Light text on a dark page is read there too.
 - **Chart blur boxes sit right on stretched charts and charts with a border**, and a chart read again after a change is checked a second time, as on the first run.

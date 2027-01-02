@@ -684,6 +684,7 @@ customer service staff agent team people everyone nobody someone something nothi
     const letters = (w.text.match(/[A-Za-z]/g) || []).length;
     return letters <= 3 && w.text.replace(/\s/g, '').length <= 4 && !regs.some(r => overlap(r, w) > 0.2);
   }
+  const NAME_BIT = /^(?:\p{Lu}\.?|(?:\p{Lu}\.){2,3}|II|III|IV|VI|[JS]r\.?|MD|DDS|DVM|Ph\.?D\.?)$/u;
   const policyKey = () => $('client-names').value + '\n' + $('extra-allow').value;
   function buildMasks(words) {
     S.policyUsed = policyKey();
@@ -695,7 +696,7 @@ customer service staff agent team people everyone nobody someone something nothi
     indexColumns(words).forEach(w => labels.add(w));
     // a year-like number the user chose to mask is a value too: without this it would be "replaced" with itself
     S.valueYears = new Set(S.masks.filter(m => m.on && m.src === 'check' && YEARLIKE.test(m.text || '')).map(m => m.text));
-    const flagged = words.map(w => {
+    let flagged = words.map(w => {
       // (a scrap of a slanted label that the second look read as safe words is not masked)
       let type = w.lookSafe || w.inDate ? null : keep && w.inCm ? commentType(w) : labels.has(w) ? null : classify(w.text);
       // a scrap of two or three letters read unsurely from a map or a chart, where the text detector found no text at all,
@@ -704,15 +705,25 @@ customer service staff agent team people everyone nobody someone something nothi
       if (!type && !w.lookSafe && !w.inDate && YEARLIKE.test(w.text.trim().replace(/[-–]$/, '')) && yearOnValueAxis(w, words)) { type = 'Number or money'; S.valueYears.add(w.text.trim().replace(/[-–]$/, '')); }
       if (keep && w.inCm && !type && normW(w.text)) S.commentVocab.add(normW(w.text));
       return Object.assign({}, w, { type });
-    }).filter(w => w.type);
+    });
+    // an initial, a "Jr" or a "V" is harmless alone, but next to a hidden name it is part of that name
+    const ofName = flagged.filter(w => w.type && /^(Text not on allowlist|Client name)$/.test(w.type) && /\p{L}{2}/u.test(w.text));
+    flagged.forEach(w => {
+      if (w.type || w.lookSafe || w.inDate || !NAME_BIT.test(w.text)) return;
+      const n = ofName.find(v => Math.abs(v.y + v.h / 2 - w.y - w.h / 2) <= 0.5 * Math.max(v.h, w.h) && Math.max(v.x, w.x) - Math.min(v.x + v.w, w.x + w.w) <= 0.8 * Math.max(v.h, w.h));
+      if (n) w.type = n.type;
+    });
+    flagged = flagged.filter(w => w.type);
     flagged.sort((a, b) => (Math.round(a.y / 8) - Math.round(b.y / 8)) || (a.x - b.x));
     const groups = [];
     flagged.forEach(w => {
       const g = groups[groups.length - 1];
       const sameLine = g && Math.abs((g.y + g.h / 2) - (w.y + w.h / 2)) < Math.max(g.h, w.h) * 0.6;
-      if (g && g.type === w.type && sameLine && w.x - (g.x + g.w) < Math.max(14, w.h * 1.2) && w.x >= g.x) {
+      // one number read in two pieces ("+27" and ".8%"): what lies between them is part of it, read or not
+      const piece = g && g.type === w.type && w.type === 'Number or money' && (/^[.,%]/.test(w.text) || /[.,]$/.test(g.text));
+      if (g && g.type === w.type && sameLine && w.x - (g.x + g.w) < Math.max(14, w.h * 1.2, piece ? 1.8 * Math.max(g.h, w.h) : 0) && w.x >= g.x) {
         const x2 = Math.max(g.x + g.w, w.x + w.w), y1 = Math.min(g.y, w.y), y2 = Math.max(g.y + g.h, w.y + w.h);
-        g.text += ' ' + w.text; g.w = x2 - g.x; g.y = y1; g.h = y2 - y1; g.conf = Math.min(g.conf ?? 100, w.conf ?? 100);
+        g.text += (piece ? '' : ' ') + w.text; g.w = x2 - g.x; g.y = y1; g.h = y2 - y1; g.conf = Math.min(g.conf ?? 100, w.conf ?? 100);
       } else groups.push({ x: w.x, y: w.y, w: w.w, h: w.h, type: w.type, text: w.text, on: true, src: 'auto', conf: w.conf });
     });
     // core: the box before it grew to the ink, for the unread-text check, which judges the reader's own coverage
@@ -1448,8 +1459,8 @@ customer service staff agent team people everyone nobody someone something nothi
     // a part that is (nearly) its whole region keeps what the second look read there; a date read on a slanted label
     // is one mask over the whole label, along its slant
     const parts = S.unread.regions.filter(r => !r.safe && !r.blob && !r.date).flatMap(r => {
-      const ps = VSContext.unreadParts([r], cover);
-      if (!(Math.abs(r.angle || 0) > 3)) ps.forEach(p => toWholeWords(p));   // a part that ends inside a word takes the rest of it (not along a slant)
+      let ps = VSContext.unreadParts([r], cover);
+      if (!(Math.abs(r.angle || 0) > 3)) ps = ps.map(p => besideWords(p, r)).filter(Boolean);   // a part that ends inside a word takes the rest of it (not along a slant)
       return ps.map(p => (r.read && ps.length === 1 && p.w * p.h >= 0.7 * r.w * r.h ? Object.assign(p, { read: r.read }, r.weak ? { weak: true } : {}) : p));
     });
     const dated = S.unread.regions.filter(r => r.date).map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h, read: r.date, slant: { angle: r.angle, len: r.len, thick: r.thick } }));
@@ -1458,6 +1469,26 @@ customer service staff agent team people everyone nobody someone something nothi
       return Object.assign({ x: x0, y: y0, w: Math.ceil(p.x + p.w) - x0, h: Math.ceil(p.y + p.h) - y0, type: VSContext.UNREAD_TYPE, text: '(unread text)', on: true, src: 'auto' },
         p.read ? { read: p.read } : {}, p.weak ? { weak: true } : {}, p.slant ? { slant: p.slant } : {});
     });
+  }
+  // An unread part at the end of its region, grown to whole words, but not over the next label: a word read there that lies
+  // mostly outside this region is not what the region found. What is left is dropped only when nothing at all is drawn in it.
+  function besideWords(p, r) {
+    const next = S.words.filter(w => !w.ghost && w.conf >= 80 && Math.min(w.y + w.h, r.y + r.h) - Math.max(w.y, r.y) > 0.6 * w.h && (w.x + w.w / 2 > r.x + r.w || w.x + w.w / 2 < r.x));
+    const before = { x: p.x, w: p.w };
+    toWholeWords(p);
+    for (const w of next) {
+      if (w.x > before.x && w.x < p.x + p.w) p.w = Math.max(1, w.x - 1 - p.x);
+      else if (w.x < before.x && w.x + w.w > p.x) { const e = p.x + p.w; p.x = Math.min(e - 1, w.x + w.w + 1); p.w = e - p.x; }
+    }
+    return p.w < before.w && blank(p) ? null : p;
+  }
+  function blank(b) {
+    const P = pixels(); if (!P) return false;
+    const x0 = Math.max(0, Math.ceil(b.x)), x1 = Math.min(P.W, Math.floor(b.x + b.w)), y0 = Math.max(0, Math.ceil(b.y)), y1 = Math.min(P.H, Math.floor(b.y + b.h));
+    if (x1 <= x0 || y1 <= y0) return true;
+    const o = (y0 * P.W + x0) * 4;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = (y * P.W + x) * 4; if (Math.abs(P.d[i] - P.d[o]) + Math.abs(P.d[i + 1] - P.d[o + 1]) + Math.abs(P.d[i + 2] - P.d[o + 2]) > 30) return false; }
+    return true;
   }
   const allMasks = () => { const base = buildMasks(S.words).concat(contextMasks().map(m => toWholeWords(m))); return base.concat(unreadMasks(base)); };
   // the store package carries its models; the web app fetches each once

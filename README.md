@@ -40,12 +40,13 @@ part of the screen you want, and once the check passes the masked image is on yo
 shading) stay the real ones, and the review screen says so. Once the picture is read, VaultSnip offers to **blur every
 chart shape** in one click, or drag over one with **Blur a chart**.
 
-**How safe it is, measured:** on 20 generated dashboards with known sensitive words (seed 3, reproducible with
-`npm run bench`), **0.25% of the area of sensitive text was still readable** after masking and the check, and
-**5 of 1,780 upright sensitive words had more than 15% of their letters uncovered** (2 numbers in part, a one-letter
-initial, a sliver of a product name and one organisation the reader never saw). That is why the review screen asks you
-to look before you share. Details and how to reproduce it: [ACCURACY.md](ACCURACY.md#where-it-stands-in-013). To
-measure on your own screenshots, privately: `npm run bench:real:label`.
+**How safe it is, measured:** on 20 generated dashboards with known sensitive words (seed 3; the
+commands are in the details), **3 of 1,780 upright sensitive words had more than 15% of their letters
+uncovered**: a "%" sign, the edge of an "I", and a number the dashboard itself had cut to a sliver. On 20 more that the
+app had never been tried on (seeds 41 and 77) it was **0 of 1,753**. By area, 0.54% of the boxes around sensitive text
+was uncovered, mostly empty strips above and below the letters. These are generated pictures, not yours: the review
+screen asks you to look before you share. Details: [ACCURACY.md](ACCURACY.md#where-it-stands-in-0151). To measure on
+your own screenshots, privately: `npm run bench:real:label`.
 
 ```
 paste → quick local OCR → mask everything except an allowlist → first masked image on screen (seconds)
@@ -58,9 +59,9 @@ paste → quick local OCR → mask everything except an allowlist → first mask
 
 <img src=".github/media/vaultsnip-demo.gif" alt="VaultSnip walkthrough on the fictional sample dashboard: paste a screenshot, the first masks in seconds, the background checks finishing, copying the masked image, blurring every chart shape in one click, and the replica with made-up values drawn in place" width="900">
 
-*VaultSnip 0.14.0 on the bundled fictional sample: the first masks within seconds, the full check about half a minute later on a 2-core laptop (the recording skips the waits).*
+*VaultSnip 0.15.1 on the bundled fictional sample: the first masks within seconds, the full check about half a minute later (the recording skips the waits).*
 
-**Video walkthrough:** [VaultSnip on YouTube](https://www.youtube.com/watch?v=Vp-vUWQXGiw).
+**Video walkthrough:** [VaultSnip on YouTube](https://www.youtube.com/watch?v=Vp-vUWQXGiw) (an earlier version; the picture above is the current one).
 
 ## Features
 
