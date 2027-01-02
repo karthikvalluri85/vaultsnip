@@ -30,12 +30,16 @@ const PLAIN = pageHtml('<h2 style="position:absolute;left:30px;top:10px">Sales P
   + tableHtml([['Region', 'Customer Segment', 'Launch Year', 'Status'], ['EMEA', 'Retail', '2019', 'Active'], ['APAC', 'Online', '2023', 'Active'], ['AMER', 'Direct', '2016', 'Closed'], ['LATAM', 'Partner', '2021', 'Active']], 40, 80)
   + tableHtml([['Year', 'Sales'], ['2024', '$1,204'], ['2025', '$1,388'], ['2026', '$1,410']], 40, 330));
 
+const DECIMALS = pageHtml(tableHtml([['Region', 'Q1', 'Q2', 'Total'], ['North', '12.4', '15.1', '27.5']], 40, 80));
+
+const NAMED = pageHtml(tableHtml([['Campaign', 'Sales'], ['bf_koelpin_50', '$1,204'], ['@bradford22', '$1,388'], ['/customers/trantow/case?ref=7', '$1,410'], ['webinar_reichel_29', '$1,522']], 40, 80));
+
 let failures = 0;
 const check = (cond, msg) => { console.log(`  ${cond ? '✓' : '✗'} ${msg}`); if (!cond) failures++; };
 const browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {});
 const shoot = async html => { const p = await browser.newPage({ viewport: { width: 1200, height: 640 } }); await p.setContent(html); const b = await p.screenshot(); await p.close(); return b; };
 const keep = async (name, buf) => { if (process.env.OUT) await writeFile(join(process.env.OUT, name), buf); return buf; };
-const risky = await keep('risky.png', await shoot(RISKY)), plain = await keep('plain.png', await shoot(PLAIN));
+const risky = await keep('risky.png', await shoot(RISKY)), plain = await keep('plain.png', await shoot(PLAIN)), decimals = await keep('decimals.png', await shoot(DECIMALS)), named = await keep('named.png', await shoot(NAMED));
 const file = (buffer, name) => ({ name, mimeType: 'image/png', buffer });
 const pageErrors = [], offsite = [];
 async function open(init) {
@@ -143,6 +147,33 @@ try {
   const [d2] = await Promise.all([page.waitForEvent('download'), page.click('#btn-strip-dl')]);
   check(asked && d1 && d2, 'a new picture is asked about once; after the yes, downloads go straight through');
 
+  console.log('Names beside numbers');
+  const spell = await page.evaluate(() => { const T = window.__DSC.test; return {
+    shown: ['$4.2M', '12 kg', '30-Sep-2026', '4:30 PM', '€1.2bn', '21st', 'D-75', '98.6°F', 'Order 7', '+2.3 pts'].filter(t => !T.lettersSafe(t)),
+    hidden: ['bf_koelpin_50', '@bradford22', 'Li 50', '=SUM(A1,"Cremin LLC")', 'Zoë7', '王5'].filter(t => T.lettersSafe(t)) }; });
+  check(!spell.shown.length && !spell.hidden.length, `units, months and safe words may stand beside an invented number, names may not (${[...spell.shown, ...spell.hidden].join(' | ') || 'none wrong'})`);
+  await page.locator('#file').setInputFiles(file(named, 'named.png'));
+  await page.waitForFunction(() => window.__DSC.gate === 'quick', null, { timeout: 120000, polling: 30 });
+  await settled(page);
+  // what the masked image and the replica write, caught as it is drawn
+  const drawn = await page.evaluate(() => {
+    const S = window.__DSC, P = CanvasRenderingContext2D.prototype, real = P.fillText; let all = [];
+    if (S.gate !== 'pass') S.test.hideUncertain();
+    P.fillText = function (t, ...a) { all.push(String(t)); return real.call(this, t, ...a); };
+    try { S.test.maskedCanvas(1); const masked = all.join(' '); all = []; S.test.buildInPlace(false); return { masked, replica: all.join(' ') + ' ' + JSON.stringify((S.fid.map || []).map(p => p.synthetic)), read: S.masks.map(m => m.text).join(' ') }; } finally { P.fillText = real; }
+  });
+  const NAMES = /koelpin|bradford|trantow|reichel/i;
+  check((drawn.read.match(new RegExp(NAMES, 'gi')) || []).length >= 4, 'the test picture\'s four names were read and hidden');
+  check(!NAMES.test(drawn.masked) && /\$\d,\d{3}/.test(drawn.masked), 'none is drawn back into the masked image, and plain amounts are still replaced');
+  check(/\d,\d{3}/.test(drawn.replica) && !NAMES.test(drawn.replica), 'nor into the replica, which does write its made-up text');
+
+  const overCover = await page.evaluate(() => {
+    const S = window.__DSC, m = S.masks.find(q => q.on && /koelpin/i.test(q.text));
+    S.masks.push({ x: m.x - 2, y: m.y - 2, w: m.w + 4, h: m.h + 40, type: 'Number or money', text: '(table column)', on: true, src: 'auto' });
+    try { return [...S.test.maskedCanvas(1).getContext('2d').getImageData(Math.round(m.x + m.w / 2), Math.round(m.y + m.h / 2), 1, 1).data].slice(0, 3).join(); } finally { S.masks.pop(); }
+  });
+  check(overCover === '120,124,130', `a hidden name under a whole-column cover still shows as a grey box (${overCover})`);
+
   console.log('Batch mode');
   const run = async hide => page.evaluate(async h => { document.getElementById('batch-hide').checked = h; await window.__DSC.test.runBatch(); return { text: document.getElementById('batch-status').textContent, held: document.querySelectorAll('#batch-held button').length }; }, hide);
   await page.evaluate(() => document.getElementById('dlg-batch').showModal());
@@ -151,6 +182,19 @@ try {
   check(b1.held === 1 && /0 images passed/.test(b1.text), `the risky picture is held back for review (${b1.text})`);
   const b2 = await run(true);
   check(b2.held === 0 && /1 image passed/.test(b2.text) && await qrsIn(page, 'masked') === 0, `with "Hide everything the check is unsure of" it passes with the QR code hidden (${b2.text})`);
+
+  await page.evaluate(() => document.getElementById('btn-batch-clear').click());
+  await page.locator('#batch-file').setInputFiles([file(decimals, 'decimals.png'), file(plain, 'plain.png')]);
+  const b3 = await run(true);
+  check(b3.held === 0 && /2 images passed/.test(b3.text), `a row of decimals with its total is finished, and so is the file after it (${b3.text})`);
+  await page.evaluate(() => { const real = VSReceipt.draw; VSReceipt.draw = (...a) => { VSReceipt.draw = real; throw new Error('test'); }; });
+  const b4 = await run(true);
+  check(b4.held === 1 && /1 image passed/.test(b4.text), `an image that cannot be finished is held back and the next one still goes through (${b4.text})`);
+  const sums = await page.evaluate(() => {
+    const T = window.__DSC.test, row = (...t) => t.map((text, i) => ({ text, x: 100 + i * 150, y: 80, w: 60, h: 20 })), links = T.totalLinks(row('12.4', '15.1', '27.5'));
+    const [[m, v]] = [...links]; return { m: m.text, v, shown: T.fakeValue(m.text, 5, v) };
+  });
+  check(sums.m === '27.5' && typeof sums.v === 'number' && /^\d\d\.\d$/.test(sums.shown) && sums.shown !== '27.5', `the invented total is a number with the same decimals (27.5 → ${sums.shown})`);
 
   console.log('The desktop app (its shell simulated)');
   const desk = await open(() => { window.__copies = []; window.__TAURI__ = { core: { invoke: async (c, a) => { if (c === 'copy_png') window.__copies.push(a.dataUrl.length); } }, event: { listen: async () => () => {} } }; });

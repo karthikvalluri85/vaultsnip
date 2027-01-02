@@ -221,6 +221,18 @@ describe('dates in the replica (web/synth.js)', () => {
 });
 
 describe('made-up text that does not give the hidden text away', () => {
+  it('replaces every word of a code, not only the first', () => {
+    for (let s = 1; s <= 20; s++) {
+      const toks = Y.tokens([{ x: 0, y: 0, w: 90, h: 12, type: 'Text not on allowlist', text: 'webinar_reichel', on: true }], []);
+      expect(Y.local(toks, {}, s).get('t1').synthetic).toMatch(/^(?!.*(webinar|reichel))[a-z]+_[a-z]+$/);
+    }
+  });
+  it('replaces a two-letter name beside a number, and keeps a unit', () => {
+    const toks = Y.tokens(['li_50', '12 kg'].map((text, i) => ({ x: 0, y: i * 30, w: 60, h: 12, type: 'Number or money', text, on: true })), []);
+    const v = Y.local(toks, { fakeValue: (t: string) => t.replace(/\d/g, '3'), safeWord: (w: string) => w === 'kg' }, 5);
+    expect(v.get('t1').synthetic).toMatch(/^(?!li)[a-z]{2}_33$/);
+    expect(v.get('t2').synthetic).toBe('33 kg');
+  });
   it('replaces the letters inside a code or path, the same way wherever they appear', () => {
     const toks = Y.tokens([
       { x: 0, y: 0, w: 90, h: 12, type: 'Number or money', text: 'bf_koelpin_50', on: true },

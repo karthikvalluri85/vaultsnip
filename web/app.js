@@ -792,6 +792,12 @@ customer service staff agent team people everyone nobody someone something nothi
   // "29 °C"). It never equals the real value. Numbers stacked as an axis share one factor, so the scale still reads in
   // order. Years stay; dates become another valid date in the same year.
   const isNumberMask = m => m.type === 'Number or money' || (m.type === 'Added after check' && /\d/.test(m.text || ''));
+  // Only the digits of a number are invented; the letters around them are drawn as they were read. So they may show only
+  // when they say nothing: a unit, a month or a safe word. "bf_koelpin_50" or "@bradford22" would put the hidden name back.
+  const UNITS = new Set('bn mn mm tn mio mrd am pm st nd rd th pp bp bps mg kg km cm mb gb tb kb hr hrs min mins sec secs yr yrs mo wk wks kw kwh mwh gwh mhz ghz'.split(' '));
+  const besideNumber = w => UNITS.has(w.toLowerCase()) ? !clientNames().includes(w.toLowerCase()) : (w.length < 2 ? /^[A-Za-zµºª]$/.test(w) : !classify(w) || (!!window.VSSynth && VSSynth.monthOf(w) >= 0 && classify(w) !== 'Client name'));
+  const lettersSafe = text => (String(text || '').match(/[\p{L}\p{M}]+/gu) || []).every(besideNumber);
+  const redrawn = m => isNumberMask(m) && (!m.text || m.text === '(table column)' || lettersSafe(m.text));   // otherwise a grey box
   function seeded(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
   function hash(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
   // two significant figures: 64,947 → 65,000, 0.0734 → 0.073
@@ -968,27 +974,12 @@ customer service staff agent team people everyone nobody someone something nothi
     lines(m => m.y + m.h / 2, m => m.x + m.w / 2, 'y');   // x-axis ticks: one row
     return out;
   }
-  // Detects percentage groups (summing to ~100) and sum-of-parts relationships so faked totals equal the sum of faked parts.
+  // Finds a total in a row of numbers, so the invented total equals the sum of the invented parts. The values are numbers,
+  // as fakeValue expects for the exact value to show.
   function totalLinks(nums) {
     const out = new Map();
     const val = m => parseFloat((m.text.match(/\d[\d,]*(?:\.\d+)?/g) || ['NaN'])[0].replace(/,/g, ''));
     const isPct = m => /^\s*\d[\d.,]*\s*%/.test(m.text) || /%\s*$/.test(m.text);
-    // Percentage groups: clusters of % values on the same horizontal band whose real values sum to ~100
-    const pctNums = nums.filter(isPct);
-    const pctBands = [];
-    pctNums.forEach(m => {
-      const b = pctBands.find(b => Math.abs(b[0].y + b[0].h / 2 - (m.y + m.h / 2)) < Math.max(b[0].h, m.h) * 0.7);
-      if (b) b.push(m); else pctBands.push([m]);
-    });
-    pctBands.forEach(band => {
-      if (band.length < 2) return;
-      const sum = band.reduce((s, m) => s + val(m), 0);
-      if (sum < 85 || sum > 115) return;
-      let remaining = 100;
-      band.slice(0, -1).forEach(m => { const faked = Math.round(val(m) / sum * 100); out.set(m, m.text.replace(/\d[\d.,]*/, String(faked))); remaining -= faked; });
-      const last = band[band.length - 1];
-      out.set(last, last.text.replace(/\d[\d.,]*/, String(Math.max(1, remaining))));
-    });
     // Sum-of-parts: in a Y band, if one value ≈ sum of the rest (±6%), make faked total = sum of faked parts
     const yBands = [];
     nums.filter(m => !isPct(m)).forEach(m => {
@@ -1005,10 +996,9 @@ customer service staff agent team people everyone nobody someone something nothi
       // Already faked parts sum; force total to match
       const partMasks = vals.slice(1).map(x => x.m);
       const totalM = vals[0].m;
-      if (partMasks.some(m => out.has(m))) return; // already normalised by pct pass
       const fakeParts = partMasks.map(m => parseFloat((fakeValue(m.text, hash(m.text + '|' + Math.round(m.x) + '|' + Math.round(m.y)), undefined) || '0').replace(/[^0-9.]/g, '')) || val(m));
       const fakeTotal = fakeParts.reduce((s, v) => s + v, 0);
-      out.set(totalM, totalM.text.replace(/\d[\d,]*(?:\.\d+)?/, String(Math.round(fakeTotal))));
+      if (Number.isFinite(fakeTotal)) out.set(totalM, fakeTotal);
     });
     return out;
   }
@@ -1028,13 +1018,13 @@ customer service staff agent team people everyone nobody someone something nothi
       if (best < 60) ink = (bgC[0] + bgC[1] + bgC[2]) / 3 > 128 ? [40, 40, 40] : [235, 235, 235];
       return { bg: `rgb(${bgC.join(',')})`, ink: `rgb(${ink.join(',')})`, bold: dark / (w * h) > 0.22 };
     };
-    const plainNums = masks.filter(m => isNumberMask(m) && m.text && m.text !== '(table column)');
-    const nums = masks.filter(isNumberMask), blocks = masks.filter(m => m.text === '(table column)'), axes = axisFactors(plainNums), totals = totalLinks(plainNums);
+    const plainNums = masks.filter(m => redrawn(m) && m.text && m.text !== '(table column)');
+    const nums = masks.filter(redrawn), blocks = masks.filter(m => m.text === '(table column)'), axes = axisFactors(plainNums), totals = totalLinks(plainNums);
     const exact = m => axes.has(m) ? axes.get(m) : totals.has(m) ? totals.get(m) : undefined;
-    masks.forEach(m => {
-      x.fillStyle = isNumberMask(m) || blocks.includes(m) ? colours(m).bg : '#787c82';
-      x.fillRect(m.x * scale, m.y * scale, m.w * scale, m.h * scale);
-    });
+    // grey boxes go over a column's plain cover, so a hidden label looks hidden rather than missing
+    const plain = m => redrawn(m) || blocks.includes(m), fillBox = (m, c) => { x.fillStyle = c; x.fillRect(m.x * scale, m.y * scale, m.w * scale, m.h * scale); };
+    masks.filter(plain).forEach(m => fillBox(m, colours(m).bg));
+    masks.filter(m => !plain(m)).forEach(m => fillBox(m, '#787c82'));
     nums.forEach(m => {
       if (!m.text || m.text === '(table column)') return;
       const c = colours(m), value = fakeValue(m.text, hash(m.text + '|' + Math.round(m.x) + '|' + Math.round(m.y)), exact(m));
@@ -2259,13 +2249,16 @@ customer service staff agent team people everyone nobody someone something nothi
         for (const pg of pages) {
           if (pages.length > 1) $('batch-status').textContent = `Processing ${i + 1} of ${batchFiles.length}: ${item.name}, page ${pg.page} of ${pages.length}`;
           S.sample = null; S.fileBase = pg.base;
-          await startReview(pg.canvas);
-          if (S.gate !== 'pass' && autoHide && (S.gate === 'review' || S.gate === 'blocked')) hideUncertain();
-          if (S.gate !== 'pass') { heldHere++; held.push({ name: pg.base, canvas: pg.canvas, gate: S.gate }); continue; }
-          const facts = await receiptFacts();
-          batchResults.push({ name: maskedName(), blob: facts.blob });
-          if (withReceipt) batchResults.push({ name: maskedName().replace(/\.png$/, '-receipt.png'), blob: await pngOf(VSReceipt.draw(facts, facts.image)) });
-          passed++;
+          // one image that cannot be finished is held back; it must not stop the files after it
+          try {
+            await startReview(pg.canvas);
+            if (S.gate !== 'pass' && autoHide && (S.gate === 'review' || S.gate === 'blocked')) hideUncertain();
+            if (S.gate !== 'pass') { heldHere++; held.push({ name: pg.base, canvas: pg.canvas, gate: S.gate }); continue; }
+            const facts = await receiptFacts(), made = [{ name: maskedName(), blob: facts.blob }];
+            if (withReceipt) made.push({ name: maskedName().replace(/\.png$/, '-receipt.png'), blob: await pngOf(VSReceipt.draw(facts, facts.image)) });
+            batchResults.push(...made);
+            passed++;
+          } catch (e) { console.error(e); heldHere++; held.push({ name: pg.base, canvas: pg.canvas, gate: 'error' }); }
         }
         item.status = heldHere && !passed ? 'held' : 'done';
         if (heldHere && passed) item.note = (item.note ? item.note + ', ' : '') + `${heldHere} held back`;
@@ -2273,7 +2266,7 @@ customer service staff agent team people everyone nobody someone something nothi
       }
     } finally { S.batch = false; }
     const images = batchResults.filter(r => !/-receipt\.png$/.test(r.name)).length;
-    $('batch-status').textContent = `Done. ${images} image${images === 1 ? '' : 's'} passed the check` + (held.length ? `; ${held.length} held back because the check did not pass. Open each one below to review it.` : '.');
+    $('batch-status').textContent = `Done. ${images} image${images === 1 ? '' : 's'} passed the check` + (held.length ? `; ${held.length} held back because the check did not pass or the image could not be finished. Open each one below to review it.` : '.');
     renderHeld(held);
     $('btn-batch-dl').hidden = !batchResults.length; $('btn-batch-dl').disabled = !batchResults.length;
     $('btn-batch-clear').hidden = false;
@@ -2283,7 +2276,7 @@ customer service staff agent team people everyone nobody someone something nothi
     box.hidden = !held.length; box.innerHTML = '';
     held.forEach(h => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'btn';
-      b.textContent = `Review ${h.name} (${h.gate === 'blocked' ? 'blocked' : h.gate === 'review' ? 'review needed' : 'not checked'})`;
+      b.textContent = `Review ${h.name} (${h.gate === 'blocked' ? 'blocked' : h.gate === 'review' ? 'review needed' : h.gate === 'error' ? 'could not be finished' : 'not checked'})`;
       b.onclick = () => { $('dlg-batch').close(); S.sample = null; S.fileBase = h.name; startReview(h.canvas); };
       box.appendChild(b);
     });
@@ -2580,7 +2573,7 @@ customer service staff agent team people everyone nobody someone something nothi
     const px = pixels(), hide = S.masks.filter(m => m.on), codes = px && window.VSLook ? VSLook.qrCodes({ width: px.W, height: px.H, data: px.d }).filter(c => hiddenShare(c, hide) > 0.6) : [];
     const inCode = m => codes.some(c => hiddenShare(m, [c]) > 0.5);
     const toks = VSSynth.tokens(joinEmails(S.masks.filter(m => m.on && !underBlur(m) && !inCode(m)).map(m => Object.assign({}, m))).flatMap(splitAtColumns), S.words);
-    const values = VSSynth.local(toks, { fakeValue, axisFactors, safeWord: w => !classify(w) }, S.seed);
+    const values = VSSynth.local(toks, { fakeValue, axisFactors, safeWord: besideNumber }, S.seed);
     // masks are in the reading copy's pixels; the replica is drawn on the full-size picture, so each box is scaled up
     const full = S.img.full || S.img, k = full.width / S.img.width;
     const map = VSSynth.combine(toks, values).map(p => Object.assign(p, { x: p.x * k, y: p.y * k, w: p.w * k, h: p.h * k },
@@ -2717,5 +2710,5 @@ customer service staff agent team people everyone nobody someone something nothi
 
   // expose for tests
   window.__DSC = S;
-  S.test = { drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, lookAgain, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
+  S.test = { totalLinks, lettersSafe, drawnMark, pixelsOf, splitAtColumns, joinSlanted, joinEmails, indexColumns, sessionKey, readersStarted: () => slots.filter(sl => sl.p).length, prewarm, textSizeFactor, fitScale, detectCharts, blurAllCharts, makeZip, crc32, runBatch, openPdf, detectFingerprint, lookAgain, hideUncertain, receiptFacts, buildInPlace, replicaImage, describePatch, fakeValue, maskedCanvas, axisFactors, classify, countLabels, updateGate, plausible, columnFill, ocr: ocrPass, prep, findComments, commentType, scrubQuote, buildMasks, contextMasks, scoreContext, layoutInput, detectRegions, unreadMasks };
 })();

@@ -72,11 +72,29 @@ window.slantedBox = { x: r0.left + 260, y: r0.top + 170 - Math.sin(0.6) * sw - 2
 window.labelBox = { x: r0.left + 16, y: r0.top + 16, w: 80, h: 30 };
 </script>`;
 
+// Charts that are off screen, refreshed or added once the blur is on. The first sits in an inline box whose
+// "overflow: hidden" clips nothing; the last is tainted and far down the page.
+const livePage = (otherOrigin) => `<!doctype html><meta charset="utf-8"><title>Live dashboard</title>
+<style>body{margin:0;background:#f4f5f7}canvas{display:block;margin:20px;background:#fff}</style>
+<span style="overflow:hidden"><canvas id="own" width="640" height="200"></canvas></span>
+<div id="more" style="height:1100px"></div>
+<canvas id="far" width="640" height="200"></canvas><div style="height:300px"></div>
+<script>
+const text = (c, lines) => { const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.fillStyle = '#111'; x.font = '24px Arial'; lines.forEach((l, i) => x.fillText(l, 20, 40 + i * 44)); };
+const own = document.getElementById('own'), far = document.getElementById('far'), img = new Image();
+window.drawOwn = (...l) => text(own, ['Region', ...l]);
+window.drawFar = (...l) => { text(far, ['Region', ...l]); far.getContext('2d').drawImage(img, 600, 10, 24, 24); };
+window.addChart = () => { const c = document.createElement('canvas'); c.width = 640; c.height = 160; document.getElementById('more').append(c); text(c, ['Region', 'Umbrella Holdings']); };
+drawOwn('Kestrelmoor Holdings');
+img.onload = () => { drawFar('Globex Corporation'); window.ready = true; };
+img.src = '${otherOrigin}icon.png';
+</script>`;
+
 const serve = (handler) => new Promise((r) => { const s = createServer(handler); s.listen(0, '127.0.0.1', () => r(s)); });
 const icon = await readFile(join(root, 'web/icons/icon32.png'));
 const other = await serve((req, res) => { res.writeHead(200, { 'content-type': 'image/png' }); res.end(icon); });
 const otherOrigin = `http://127.0.0.1:${other.address().port}/`;
-const main = await serve((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page(otherOrigin)); });
+const main = await serve((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(req.url === '/live' ? livePage(otherOrigin) : page(otherOrigin)); });
 const base = `http://127.0.0.1:${main.address().port}/`;
 
 let failures = 0;
@@ -119,11 +137,11 @@ try {
   tab.on('pageerror', (e) => pageErrors.push(e.message));
   await tab.goto(base);
   await tab.waitForFunction(() => window.taintedReady);
-  const trigger = () => sw.evaluate(async (url) => {
-    const [t] = await chrome.tabs.query({ url: url + '*' });
+  const trigger = (url = base) => sw.evaluate(async (url) => {
+    const [t] = await chrome.tabs.query({ url });
     await chrome.tabs.update(t.id, { active: true });
     await globalThis.vaultsnip.redactCanvases(t.id);
-  }, base);
+  }, url);
 
   console.log('Before redaction (sanity: the test can read the PII)');
   // VS_SHOTS=<folder> keeps the before/after screenshots, to look at or to use as visual baselines.
@@ -169,6 +187,48 @@ try {
   await trigger();
   await tab.waitForTimeout(500);
   check(await tab.$('vaultsnip-redactions') === null, 'running it again removes the overlays');
+
+  console.log('Charts off screen, refreshed or added once the blur is on');
+  const live = await context.newPage();
+  live.on('pageerror', (e) => pageErrors.push(e.message));
+  await live.goto(base + 'live');
+  await live.waitForFunction(() => window.ready);
+  const see = async () => readable(await live.screenshot());
+  const facts = () => live.$eval('vaultsnip-redactions', (h) => ({ ...h.dataset }));
+  // waits until no chart is hidden any more, so the checks below cannot pass just because everything is covered
+  const allRead = () => live.waitForFunction(() => document.querySelector('vaultsnip-redactions')?.dataset.hidden === '0', null, { timeout: 30_000, polling: 200 }).then(() => true, () => false);
+  await trigger(base + 'live');
+  await live.waitForSelector('vaultsnip-redactions[data-state]', { state: 'attached', timeout: 120_000 });
+  const first = await see();
+  check(has(first, 'Region') && !has(first, 'Kestrelmoor'), 'a chart inside an inline box is masked where it shows');
+  check((await facts()).hidden === '1', 'a chart off screen that only a screenshot can read is not counted as blurred');
+  // two refreshes, the second while the first is being read
+  await live.evaluate(() => window.drawOwn('Kestrelmoor Holdings', 'Globex Ltd'));
+  await live.waitForTimeout(450);
+  await live.evaluate(() => window.drawOwn('', '', 'Umbrella Holdings'));
+  await live.waitForTimeout(6000);
+  const twice = await see();
+  check(has(twice, 'Region') && !has(twice, 'Umbrella'), 'a chart drawn again while it is being read is read again');
+  await live.evaluate(() => window.addChart());
+  await live.waitForTimeout(500);
+  check(!has(await see(), 'Umbrella'), 'a chart added later is hidden at once');
+  await live.waitForTimeout(6000);
+  const added = await see();
+  check((added.match(/Region/gi) ?? []).length === 2 && !has(added, 'Umbrella'), 'and then read and masked, with its safe label readable');
+  await live.evaluate(() => document.getElementById('far').scrollIntoView({ block: 'center' }));
+  await live.waitForTimeout(200);
+  check(!has(await see(), 'Globex'), 'a chart scrolled into view stays hidden until it has been read');
+  check(await allRead(), 'it is then read');
+  const far = await see();
+  check(has(far, 'Region') && !has(far, 'Globex'), 'and masked, with its safe label readable');
+  await live.evaluate(() => window.drawFar('', '', 'Umbrella Holdings'));
+  await live.waitForTimeout(8000);
+  const refreshed = await see();
+  check(has(refreshed, 'Region') && !has(refreshed, 'Umbrella'), 'a chart only a screenshot can read is masked again after its data changes');
+  await trigger(base + 'live');
+  await live.waitForTimeout(300);
+  check(has(await see(), 'Umbrella'), 'the test can read that name once the blur is removed');
+  await live.close();
   check(pageErrors.length === 0, `no page errors${pageErrors.length ? ': ' + pageErrors.join(' | ') : ''}`);
 
   console.log('Toolbar snip (existing behaviour, same service worker)');
